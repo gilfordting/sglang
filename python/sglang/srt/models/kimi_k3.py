@@ -2014,11 +2014,15 @@ def _kda_cp_plan(forward_batch: ForwardBatch, local_rows: Optional[int] = None):
             total,
             forward_batch.extend_seq_lens_cpu,
         )
+        # per_rank_actual_token can describe padded shards; the valid
+        # interleave rows of each rank follow from the token count alone.
+        size = parallel.attn_cp_size
+        valid = [total // size + (r < total % size) for r in range(size)]
         plan = build_transport_plan(
             total,
-            parallel.attn_cp_size,
+            size,
             parallel.attn_cp_rank,
-            metadata.per_rank_actual_token,
+            valid,
             local_rows,
             forward_batch.input_ids.device,
         )
