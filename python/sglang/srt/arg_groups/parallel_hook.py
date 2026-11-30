@@ -244,7 +244,12 @@ def handle_kda_dwdp(server_args: Any):
     size = cfg.kda_dwdp_size
     if size is None:
         return
-    if cfg.disaggregation_mode != "prefill":
+    from sglang.srt.environ import envs
+
+    # Under KDA CP the KDA heads are replicated over the CP (= TP) group, the
+    # same layout DWDP shards for attention DP.
+    kda_cp = bool(envs.SGLANG_K3_KDA_CP.get()) and bool(cfg.enable_prefill_cp)
+    if cfg.disaggregation_mode != "prefill" and not kda_cp:
         raise ValueError(
             "--kda-dwdp-size runs on PD prefill workers only "
             f"(--disaggregation-mode prefill; got {cfg.disaggregation_mode!r}): a "
@@ -261,13 +266,21 @@ def handle_kda_dwdp(server_args: Any):
         attn_cp_size=view.attn_cp_size,
         attn_dp_size=cfg.attn_dp_size,
     )
-    if cfg.attn_dp_size <= 1 or cfg.attn_dp_size % size != 0:
+    if kda_cp:
+        if attn_tp_size != 1:
+            raise ValueError(
+                "--kda-dwdp-size under SGLANG_K3_KDA_CP needs attention TP 1 "
+                f"(--attn-cp-size == --tp-size); got attention TP {attn_tp_size}."
+            )
+    elif cfg.attn_dp_size <= 1 or cfg.attn_dp_size % size != 0:
         raise ValueError(
             f"--kda-dwdp-size ({size}) needs attention DP and must divide the "
             f"attention-DP size ({cfg.attn_dp_size}; attention TP {attn_tp_size})."
         )
-    if view.attn_cp_size > 1:
-        raise ValueError("--kda-dwdp-size does not support --attn-cp-size > 1.")
+    if view.attn_cp_size > 1 and not kda_cp:
+        raise ValueError(
+            "--kda-dwdp-size supports --attn-cp-size > 1 only with SGLANG_K3_KDA_CP=1."
+        )
     if cfg.pp_size > 1:
         raise ValueError("--kda-dwdp-size does not support pipeline parallelism.")
     if cfg.load_format in _KDA_DWDP_LOAD_FORMATS_REFUSED:
