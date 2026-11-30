@@ -344,6 +344,11 @@ def build_transport_plan(
 def interleave_to_contiguous(x: torch.Tensor, plan: TransportPlan, group) -> torch.Tensor:
     import torch.distributed as dist
 
+    assert x.shape[0] >= plan.n_local == sum(plan.send_splits), (
+        "KDA CP transport: local rows do not match the interleave metadata",
+        tuple(x.shape), plan.n_local, plan.n_local_padded, plan.send_splits,
+        plan.recv_splits,
+    )
     recv = x.new_empty((sum(plan.recv_splits), *x.shape[1:]))
     dist.all_to_all_single(
         recv, x[: plan.n_local].contiguous(), plan.recv_splits, plan.send_splits,

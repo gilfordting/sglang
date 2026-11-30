@@ -1995,7 +1995,11 @@ def _kda_cp_plan(forward_batch: ForwardBatch, local_rows: Optional[int] = None):
     if not is_interleave_extend(forward_batch):
         return None
     metadata = forward_batch.attn_cp_metadata
-    plan = getattr(metadata, "_kda_cp_plan", None)
+    key = (tuple(forward_batch.extend_seq_lens_cpu), local_rows)
+    cached = getattr(metadata, "_kda_cp_plan", None)
+    plan = None
+    if cached is not None and (local_rows is None or cached[0] == key):
+        plan = cached[1]
     if plan is None:
         if local_rows is None:
             return None
@@ -2018,7 +2022,15 @@ def _kda_cp_plan(forward_batch: ForwardBatch, local_rows: Optional[int] = None):
             local_rows,
             forward_batch.input_ids.device,
         )
-        metadata._kda_cp_plan = plan
+        metadata._kda_cp_plan = (key, plan)
+        if not getattr(_kda_cp_plan, "_logged", False):
+            _kda_cp_plan._logged = True
+            logger.info(
+                "KDA CP plan: total=%d local_rows=%d per_rank=%s send=%s recv=%s "
+                "extend=%s",
+                total, local_rows, metadata.per_rank_actual_token, plan.send_splits,
+                plan.recv_splits, list(forward_batch.extend_seq_lens_cpu)[:8],
+            )
     return plan
 
 

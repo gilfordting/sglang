@@ -1118,9 +1118,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
         group = parallel.attn_cp_group.device_group
         meta = forward_batch.attn_cp_metadata
         lens = [int(x) for x in forward_batch.extend_seq_lens_cpu]
-        layout = getattr(meta, "_kda_cp_layout", None)
-        if layout is None:
-            layout = meta._kda_cp_layout = build_layouts(lens, world)[rank]
+        cached = getattr(meta, "_kda_cp_layout", None)
+        if cached is None or cached[0] != tuple(lens):
+            meta._kda_cp_layout = (tuple(lens), build_layouts(lens, world)[rank])
+        layout = meta._kda_cp_layout[1]
         comm = CPComm(group)
         cache = self.state_layer_cache(layer.layer_id)
         conv_pool, ssm_pool = cache.conv[0], cache.temporal
@@ -1235,7 +1236,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
             return core_attn_out
 
         cp_meta = getattr(forward_batch, "attn_cp_metadata", None)
-        if getattr(cp_meta, "_kda_cp_plan", None) is not None:
+        cached = getattr(cp_meta, "_kda_cp_plan", None)
+        if cached is not None and cached[0][0] == tuple(
+            forward_batch.extend_seq_lens_cpu or ()
+        ):
             return self._forward_extend_kda_cp(layer, forward_batch, mixed_qkv, a, b)
 
         if self.prefill_graph_metadata is not None:
