@@ -139,13 +139,16 @@ def kda_cp_conv(
     conv_seed: Dict[int, torch.Tensor],
     comm,
     world: int,
+    split_size: int = 0,
 ):
     """Causal depthwise conv + SiLU on this rank's rows, with the cross-rank halo.
 
     mixed_qkv: [n_local, C_dim] pre-conv rows (padding rows beyond the pieces
     are allowed). weight: [C_dim, W]. conv_seed[req]: [W-1, C_dim] window of
     the tokens before the request's extend (zeros for a fresh request).
-    Returns (out [n_local, C_dim], conv_final {req: [W-1, C_dim]}).
+    Returns (out [n_local, C_dim], conv_final {req: [W-1, C_dim]}); with
+    ``split_size`` the output is instead three contiguous [n_local, split_size]
+    planes (q, k, v), which the KDA kernel reads without a copy.
     """
     n_local, cdim = mixed_qkv.shape
     w = weight.shape[1]
@@ -169,20 +172,69 @@ def kda_cp_conv(
         rows = torch.cat([conv_seed[p.req], prev[h - have:]], 0)
         return rows[-h:]
 
-    out = torch.empty_like(mixed_qkv)
-    if n_local > 0 and not layout.pieces:
-        out.zero_()
     conv_final = {}
-    for p in layout.pieces:
-        x = torch.cat([history(p), mixed_qkv[p.lo:p.hi]], 0)  # [h + L, cdim]
+    if not layout.pieces:
+        z = torch.zeros_like(mixed_qkv)
+        return (z.view(n_local, 3, -1).unbind(1) if split_size else z), conv_final
+    hist = torch.stack([history(p) for p in layout.pieces])  # [n, h, cdim]
+    for i, p in enumerate(layout.pieces):
+        if p.ends_req:
+            L = p.hi - p.lo
+            tail_rows = mixed_qkv[max(p.lo, p.hi - h):p.hi]
+            conv_final[p.req] = (
+                torch.cat([hist[i][L:], tail_rows], 0) if L < h else tail_rows.clone()
+            )
+    lo, hi = layout.pieces[0].lo, layout.pieces[-1].hi
+    try:
+        from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_fn
+    except ImportError:  # pragma: no cover - reference path for standalone tests
+        causal_conv1d_fn = None
+    lens = [p.hi - p.lo for p in layout.pieces]
+    if causal_conv1d_fn is not None and split_size:
+        y = causal_conv1d_fn(
+            mixed_qkv[lo:hi].transpose(0, 1),
+            weight,
+            bias,
+            conv_states=hist.transpose(-1, -2),
+            query_start_loc=_cu(lens, mixed_qkv.device).to(torch.int32),
+            seq_lens_cpu=lens,
+            cache_indices=torch.arange(len(lens), dtype=torch.int32, device=mixed_qkv.device),
+            has_initial_state=torch.ones(len(lens), dtype=torch.bool, device=mixed_qkv.device),
+            activation="silu",
+            output_split_size=split_size,
+        )  # [3, hi - lo, split_size]
+        if lo == 0 and hi == n_local:
+            return y.unbind(0), conv_final
+        planes = y.new_zeros((3, n_local, split_size))
+        planes[:, lo:hi] = y
+        return planes.unbind(0), conv_final
+    out = torch.zeros_like(mixed_qkv)
+    if causal_conv1d_fn is not None:
+        # One varlen launch over the pieces; scratch windows seed each piece
+        # (the kernel writes the final windows back into the scratch).
+        y = causal_conv1d_fn(
+            mixed_qkv[lo:hi].transpose(0, 1),
+            weight,
+            bias,
+            conv_states=hist.transpose(-1, -2),
+            query_start_loc=_cu(lens, mixed_qkv.device).to(torch.int32),
+            seq_lens_cpu=lens,
+            cache_indices=torch.arange(len(lens), dtype=torch.int32, device=mixed_qkv.device),
+            has_initial_state=torch.ones(len(lens), dtype=torch.bool, device=mixed_qkv.device),
+            activation="silu",
+        )
+        out[lo:hi] = y.transpose(0, 1)
+        return out, conv_final
+    for i, p in enumerate(layout.pieces):
+        x = torch.cat([hist[i], mixed_qkv[p.lo:p.hi]], 0)  # [h + L, cdim]
         y = F.conv1d(
             x.t().unsqueeze(0).float(), weight.float().unsqueeze(1), None, groups=cdim
         )[0].t()
         if bias is not None:
             y = y + bias.float()
         out[p.lo:p.hi] = F.silu(y).to(out.dtype)
-        if p.ends_req:
-            conv_final[p.req] = x[-h:].clone()
+    if split_size:
+        return tuple(t.contiguous() for t in out.view(n_local, 3, -1).unbind(1)), conv_final
     return out, conv_final
 
 
@@ -235,7 +287,10 @@ def kda_cp_recurrence(
     device = q.device
     H, D = v.shape[2], v.shape[3]
     assert k.shape[-1] == D, "the identity trick needs V == K"
-    out = torch.zeros_like(v)
+    out = torch.empty_like(v)
+    covered = layout.pieces[-1].hi if layout.pieces else 0
+    if covered < out.shape[1]:
+        out[:, covered:].zero_()  # padding rows past the last piece
     finals: Dict[int, torch.Tensor] = {}
     cont = layout.continuing_in()
 
@@ -254,6 +309,20 @@ def kda_cp_recurrence(
         ]
     pub = torch.zeros(2, H, D, D, device=device)
     E = T = oE = oT = None
+    if len(spans) == 2 and kinds[0][0] == "E":
+        # The common case: the slice is one piece of one request. Two launches
+        # on the same inputs (no copies): from zero with v, from I with v = 0.
+        sl = slice(cont.lo, cont.hi)
+        L = cont.hi - cont.lo
+        qs, ks, vs, gs, bs = (t[:, sl] for t in (q, k, v, g, beta))
+        oE, stE = _varlen_call(kda_call, qs, ks, vs, gs, bs, states[0][None].clone(), [L])
+        oT, stT = _varlen_call(
+            kda_call, qs, ks, torch.zeros_like(vs), gs, bs, states[1][None].contiguous(), [L]
+        )
+        E, T = stE[0], stT[0]
+        if not cont.ends_req:
+            pub[0], pub[1] = E, T
+        spans = []
     if spans:
         idx = _span_index(tuple(spans), str(device))
         qa, ka, ga, ba = (t.index_select(1, idx) for t in (q, k, g, beta))
@@ -286,9 +355,12 @@ def kda_cp_recurrence(
         X = torch.zeros(H, D, D, device=device)
         for j in range(layout.req_start_rank[cont.req], layout.rank):
             X = torch.baddbmm(gathered[j, 0], X, gathered[j, 1])
-        # o = oE + X (M q): [H, V, K] x [L, H, K] -> [L, H, V]
-        corr = torch.einsum("hvk,lhk->lhv", X, oT[0].float())
-        out[0, cont.lo:cont.hi] = (oE[0].float() + corr).to(out.dtype)
+        # o = oE + X (M q): per head [L, K] @ [K, V], on tensor cores in bf16
+        # with fp32 accumulation (the correction is rounded to bf16 like o).
+        corr = torch.bmm(
+            oT[0].transpose(0, 1), X.transpose(1, 2).to(oT.dtype)
+        ).transpose(0, 1)
+        out[0, cont.lo:cont.hi] = oE[0] + corr
         if cont.ends_req:
             finals[cont.req] = torch.baddbmm(E, X, T)
     return out, finals

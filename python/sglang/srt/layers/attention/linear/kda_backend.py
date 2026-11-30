@@ -1145,11 +1145,16 @@ class KDAAttnBackend(MambaAttnBackendBase):
         x = mixed_qkv
         if x.shape[0] < n_local:  # the last slice may be short; pad for the conv halo
             x = torch.cat([x, x.new_zeros((n_local - x.shape[0], x.shape[1]))], 0)
+        equal = layer.q_dim == layer.k_dim == layer.v_dim
         conv_out, conv_final = kda_cp_conv(
-            x, layer.conv_weights, layer.bias, layout, conv_seed, comm, world
+            x, layer.conv_weights, layer.bias, layout, conv_seed, comm, world,
+            split_size=layer.q_dim if equal else 0,
         )
-        conv_out = conv_out[: mixed_qkv.shape[0]]
-        q, k, v = conv_out.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
+        if equal:
+            q, k, v = (t[: mixed_qkv.shape[0]] for t in conv_out)
+        else:
+            conv_out = conv_out[: mixed_qkv.shape[0]]
+            q, k, v = conv_out.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
         q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)
         k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)
         v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)
@@ -1159,12 +1164,12 @@ class KDAAttnBackend(MambaAttnBackendBase):
         if pad > 0:
             z = lambda t: torch.cat([t, t.new_zeros((1, pad, *t.shape[2:]))], 1)
             q, k, v, a, b = map(z, (q, k, v, a, b))
-        q, k, v, a, b = (t.contiguous() for t in (q, k, v, a, b))
 
         A_log = layer.A_log.reshape(-1).float().contiguous()
         dt_bias = layer.dt_bias.reshape(-1).float().contiguous()
 
         def kda_call(q_, k_, v_, g_, b_, *, state, state_indices, cu_seqlens):
+            q_, k_, v_, g_, b_ = (t.contiguous() for t in (q_, k_, v_, g_, b_))
             return fi_kda.recurrent_kda(
                 q=q_, k=k_, v=v_, g=g_, beta=b_, A_log=A_log, dt_bias=dt_bias,
                 initial_state=state, output_final_state=False,
