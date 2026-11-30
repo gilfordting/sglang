@@ -1191,19 +1191,21 @@ class KDAAttnBackend(MambaAttnBackendBase):
             kda_call, q, k, v, a, b, layout, seed, comm, world
         )
 
-        # Every replica stores every final state: one rank contributes each.
-        f_ssm = torch.zeros(n_req, H, D, D, device=dev)
-        f_conv = torch.zeros(
-            n_req, conv_pool.shape[1], conv_pool.shape[2], device=dev, dtype=torch.float32
-        )
+        # Every replica stores every final state: one rank contributes each,
+        # so one fp32 sum over the CP group carries both states.
+        n_ssm, n_conv = H * D * D, conv_pool.shape[1] * conv_pool.shape[2]
+        buf = torch.zeros(n_req, n_ssm + n_conv, device=dev, dtype=torch.float32)
         for i, st in finals.items():
-            f_ssm[i] = st
+            buf[i, :n_ssm] = st.reshape(-1)
         for i, cf in conv_final.items():
-            f_conv[i] = cf.float()
-        torch.distributed.all_reduce(f_ssm, group=group)
-        torch.distributed.all_reduce(f_conv, group=group)
-        ssm_pool.index_copy_(0, slots, f_ssm.to(ssm_pool.dtype))
-        conv_pool.index_copy_(0, slots, f_conv.to(conv_pool.dtype))
+            buf[i, n_ssm:] = cf.reshape(-1).float()
+        torch.distributed.all_reduce(buf, group=group)
+        ssm_pool.index_copy_(
+            0, slots, buf[:, :n_ssm].view(n_req, H, D, D).to(ssm_pool.dtype)
+        )
+        conv_pool.index_copy_(
+            0, slots, buf[:, n_ssm:].view(n_req, *conv_pool.shape[1:]).to(conv_pool.dtype)
+        )
         return out[:, : mixed_qkv.shape[0]]
 
     def forward_extend(
