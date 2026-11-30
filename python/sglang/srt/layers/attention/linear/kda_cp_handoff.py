@@ -1,0 +1,286 @@
+"""KDA prefill under token-sharded context parallelism (state hand-off).
+
+The packed extend stream is cut into ``C`` equal contiguous slices, one per CP
+rank, and every rank runs all KDA heads on its slice. A request may span ranks;
+its recurrence crosses a slice boundary through the affine map of each slice
+piece, ``S_out = S_in @ T + E`` (state rows ``[V, K]`` per head, as the
+FlashInfer pool stores them):
+
+* pass A, one kernel call: every piece that starts a request runs with its
+  real seed (outputs final); a piece that continues a request from the left
+  *and* continues it to the right runs twice more, from zero with the real
+  values (``E``) and from the identity with ``v = 0`` (``T``);
+* each rank publishes one affine pair, for its last piece when the request
+  continues right (``(exit, 0)`` when that piece started the request), and
+  the pairs are all-gathered (``C x 2 x [H, V, K]`` fp32, length-independent);
+* pass B: the piece continuing from the left runs from its entry state,
+  ``S = fold(S @ T_j + E_j)`` over the ranks since its request started.
+
+The short causal conv crosses boundaries with a ``conv_width - 1`` row halo.
+Every rank returns the final recurrent and conv state of each request that ends
+in its slice; the caller writes them (or their head shards) to the pools.
+
+The kernel is any varlen prefill kernel with pool-indexed in-place states,
+passed in as ``kda_call``; the identity trick needs ``V == K``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional, Sequence
+
+import torch
+import torch.nn.functional as F
+
+KDACall = Callable[..., torch.Tensor]
+"""kda_call(q, k, v, g, beta, *, state, state_indices, cu_seqlens) -> [1, T, H, D]."""
+
+
+@dataclass
+class Piece:
+    req: int
+    lo: int  # local row range on this rank
+    hi: int
+    starts_req: bool
+    ends_req: bool
+    g_lo: int  # global packed offset of lo
+
+
+@dataclass
+class RankLayout:
+    rank: int
+    n_local: int
+    pieces: List[Piece]
+    # request -> first rank holding one of its tokens / its global packed start
+    req_start_rank: Dict[int, int] = field(default_factory=dict)
+    req_g0: Dict[int, int] = field(default_factory=dict)
+
+    @property
+    def first(self) -> Optional[Piece]:
+        return self.pieces[0] if self.pieces else None
+
+    @property
+    def last(self) -> Optional[Piece]:
+        return self.pieces[-1] if self.pieces else None
+
+    def continuing_in(self) -> Optional[Piece]:
+        p = self.first
+        return p if p is not None and not p.starts_req else None
+
+    def publishes(self) -> bool:
+        p = self.last
+        return p is not None and not p.ends_req
+
+
+def build_layouts(extend_lens: Sequence[int], cp_size: int) -> List[RankLayout]:
+    """Equal contiguous slices of the packed stream (the tail is padding)."""
+    total = sum(extend_lens)
+    n_local = -(-total // cp_size)
+    starts = [0]
+    for n in extend_lens:
+        starts.append(starts[-1] + n)
+    req_start_rank = {
+        i: starts[i] // n_local for i, n in enumerate(extend_lens) if n > 0
+    }
+    layouts = []
+    for r in range(cp_size):
+        lo_g, hi_g = r * n_local, min((r + 1) * n_local, total)
+        pieces = []
+        for i, n in enumerate(extend_lens):
+            a, b = max(starts[i], lo_g), min(starts[i + 1], hi_g)
+            if a < b:
+                pieces.append(
+                    Piece(i, a - lo_g, b - lo_g, a == starts[i], b == starts[i + 1], a)
+                )
+        layouts.append(
+            RankLayout(r, n_local, pieces, req_start_rank, dict(enumerate(starts[:-1])))
+        )
+    return layouts
+
+
+class CPComm:
+    """The two collectives KDA-CP needs; tests substitute a recording fake."""
+
+    def __init__(self, group=None):
+        self.group = group
+
+    def all_gather(self, x: torch.Tensor, world: int) -> torch.Tensor:
+        import torch.distributed as dist
+
+        out = x.new_empty((world, *x.shape))
+        dist.all_gather_into_tensor(out, x.contiguous(), group=self.group)
+        return out
+
+
+def _cu(lengths: List[int], device) -> torch.Tensor:
+    out = torch.zeros(len(lengths) + 1, dtype=torch.int64)
+    if lengths:
+        out[1:] = torch.tensor(lengths, dtype=torch.int64).cumsum(0)
+    return out.to(device, non_blocking=True)
+
+
+def kda_cp_conv(
+    mixed_qkv: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    layout: RankLayout,
+    conv_seed: Dict[int, torch.Tensor],
+    comm,
+    world: int,
+):
+    """Causal depthwise conv + SiLU on this rank's rows, with the cross-rank halo.
+
+    mixed_qkv: [n_local, C_dim] pre-conv rows (padding rows beyond the pieces
+    are allowed). weight: [C_dim, W]. conv_seed[req]: [W-1, C_dim] window of
+    the tokens before the request's extend (zeros for a fresh request).
+    Returns (out [n_local, C_dim], conv_final {req: [W-1, C_dim]}).
+    """
+    n_local, cdim = mixed_qkv.shape
+    w = weight.shape[1]
+    h = w - 1
+    tail = mixed_qkv.new_zeros((h, cdim))
+    take = min(h, n_local)
+    tail[h - take:] = mixed_qkv[n_local - take:]
+    tails = comm.all_gather(tail, world)  # [world, h, cdim]: rows ending each slice
+
+    def history(p: Piece) -> torch.Tensor:
+        """The h pre-conv rows before piece p, in token order."""
+        if p.starts_req:
+            return conv_seed[p.req]
+        # The piece starts this slice; its predecessors end slice rank-1. A slice
+        # holds at least h rows of the request only if the request began at least
+        # h rows before; otherwise fall back to the request's seed window.
+        prev = tails[layout.rank - 1]
+        have = p.g_lo - layout.req_g0[p.req]  # request rows before this piece
+        if have >= h:
+            return prev
+        rows = torch.cat([conv_seed[p.req], prev[h - have:]], 0)
+        return rows[-h:]
+
+    out = torch.empty_like(mixed_qkv)
+    if n_local > 0 and not layout.pieces:
+        out.zero_()
+    conv_final = {}
+    for p in layout.pieces:
+        x = torch.cat([history(p), mixed_qkv[p.lo:p.hi]], 0)  # [h + L, cdim]
+        y = F.conv1d(
+            x.t().unsqueeze(0).float(), weight.float().unsqueeze(1), None, groups=cdim
+        )[0].t()
+        if bias is not None:
+            y = y + bias.float()
+        out[p.lo:p.hi] = F.silu(y).to(out.dtype)
+        if p.ends_req:
+            conv_final[p.req] = x[-h:].clone()
+    return out, conv_final
+
+
+def _varlen_call(kda_call, q, k, v, g, beta, states, lengths):
+    """One kernel call over pseudo-sequences with fp32 scratch states.
+
+    Kernels route calls with no more tokens than sequences to decode paths
+    that refuse fp32 states; a dummy zero sequence keeps them on prefill.
+    """
+    device = q.device
+    n_tok = q.shape[1]
+    if n_tok <= len(lengths):
+        pad = len(lengths) - n_tok + 2  # tokens > sequences after the pad
+        z = lambda t: torch.cat([t, t.new_zeros((1, pad, *t.shape[2:]))], 1)
+        q, k, v, g, beta = map(z, (q, k, v, g, beta))
+        states = torch.cat([states, states.new_zeros((1, *states.shape[1:]))], 0)
+        lengths = list(lengths) + [pad]
+    out = kda_call(
+        q, k, v, g, beta,
+        state=states,
+        state_indices=torch.arange(len(lengths), dtype=torch.int32, device=device),
+        cu_seqlens=_cu(list(lengths), device),
+    )
+    return out[:, :n_tok], states
+
+
+def kda_cp_recurrence(
+    kda_call: KDACall,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    layout: RankLayout,
+    seed: Dict[int, torch.Tensor],
+    comm,
+    world: int,
+):
+    """This rank's KDA outputs [1, n_local, H, D] and {req: final state [H, V, K]}.
+
+    seed[req]: fp32 [H, V, K] entry state of each request starting on this rank
+    (zeros for a fresh request).
+    """
+    device = q.device
+    H, D = v.shape[2], v.shape[3]
+    assert k.shape[-1] == D, "the identity trick needs V == K"
+    out = torch.zeros_like(v)
+    finals: Dict[int, torch.Tensor] = {}
+
+    cont = layout.continuing_in()
+    cont_publishes = cont is not None and not cont.ends_req
+
+    # ---- pass A: request starts (real) + E/T of a through-going piece
+    spans, kinds = [], []
+    states = []
+    for p in layout.pieces:
+        if p.starts_req:
+            spans.append((p.lo, p.hi))
+            kinds.append(("real", p))
+            states.append(seed[p.req].float())
+    if cont_publishes:
+        spans += [(cont.lo, cont.hi), (cont.lo, cont.hi)]
+        kinds += [("E", cont), ("T", cont)]
+        states += [
+            torch.zeros(H, D, D, device=device),
+            torch.eye(D, device=device).expand(H, D, D),
+        ]
+    pub = torch.zeros(2, H, D, D, device=device)
+    if spans:
+        idx = torch.cat([torch.arange(a, b) for a, b in spans]).to(device)
+        qa, ka, ga, ba = (t.index_select(1, idx) for t in (q, k, g, beta))
+        va = v.index_select(1, idx)
+        row = 0
+        for (a, b), (kind, _) in zip(spans, kinds):
+            if kind == "T":
+                va[:, row:row + b - a].zero_()
+            row += b - a
+        oa, st = _varlen_call(
+            kda_call, qa, ka, va, ga, ba,
+            torch.stack(states).contiguous(), [b - a for a, b in spans],
+        )
+        row = 0
+        for i, ((a, b), (kind, p)) in enumerate(zip(spans, kinds)):
+            if kind == "real":
+                out[:, a:b] = oa[:, row:row + b - a]
+                if p.ends_req:
+                    finals[p.req] = st[i]
+                elif p is layout.last:
+                    pub[0] = st[i]  # (exit, T = 0)
+            elif kind == "E":
+                pub[0] = st[i]
+            else:
+                pub[1] = st[i]
+            row += b - a
+
+    # ---- hand-off
+    gathered = comm.all_gather(pub, world)  # [world, 2, H, V, K]
+
+    # ---- pass B: the piece continuing from the left
+    if cont is not None:
+        s = torch.zeros(H, D, D, device=device)
+        for j in range(layout.req_start_rank[cont.req], layout.rank):
+            s = torch.baddbmm(gathered[j, 0], s, gathered[j, 1])
+        sl = slice(cont.lo, cont.hi)
+        ob, entry = _varlen_call(
+            kda_call, q[:, sl].contiguous(), k[:, sl].contiguous(),
+            v[:, sl].contiguous(), g[:, sl].contiguous(), beta[:, sl].contiguous(),
+            s.unsqueeze(0).contiguous(), [cont.hi - cont.lo],
+        )
+        out[:, cont.lo:cont.hi] = ob
+        if cont.ends_req:
+            finals[cont.req] = entry[0]
+    return out, finals
