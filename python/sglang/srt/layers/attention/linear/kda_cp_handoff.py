@@ -55,6 +55,7 @@ class RankLayout:
     # request -> first rank holding one of its tokens / its global packed start
     req_start_rank: Dict[int, int] = field(default_factory=dict)
     req_g0: Dict[int, int] = field(default_factory=dict)
+    total: int = 0  # tokens in the packed extend
 
     @property
     def first(self) -> Optional[Piece]:
@@ -94,7 +95,9 @@ def build_layouts(extend_lens: Sequence[int], cp_size: int) -> List[RankLayout]:
                     Piece(i, a - lo_g, b - lo_g, a == starts[i], b == starts[i + 1], a)
                 )
         layouts.append(
-            RankLayout(r, n_local, pieces, req_start_rank, dict(enumerate(starts[:-1])))
+            RankLayout(
+                r, n_local, pieces, req_start_rank, dict(enumerate(starts[:-1])), total
+            )
         )
     return layouts
 
@@ -154,22 +157,31 @@ def kda_cp_conv(
     w = weight.shape[1]
     h = w - 1
     tail = mixed_qkv.new_zeros((h, cdim))
-    take = min(h, n_local)
-    tail[h - take:] = mixed_qkv[n_local - take:]
+    rows_here = max(0, min(n_local, layout.total - layout.rank * n_local))
+    take = min(h, rows_here)
+    if take:
+        tail[h - take:] = mixed_qkv[rows_here - take:rows_here]
     tails = comm.all_gather(tail, world)  # [world, h, cdim]: rows ending each slice
+
+    def slice_rows(j: int) -> int:
+        return max(0, min(layout.n_local, layout.total - j * layout.n_local))
 
     def history(p: Piece) -> torch.Tensor:
         """The h pre-conv rows before piece p, in token order."""
         if p.starts_req:
             return conv_seed[p.req]
-        # The piece starts this slice; its predecessors end slice rank-1. A slice
-        # holds at least h rows of the request only if the request began at least
-        # h rows before; otherwise fall back to the request's seed window.
-        prev = tails[layout.rank - 1]
-        have = p.g_lo - layout.req_g0[p.req]  # request rows before this piece
-        if have >= h:
-            return prev
-        rows = torch.cat([conv_seed[p.req], prev[h - have:]], 0)
+        # The piece starts this slice, so the rows before it end the previous
+        # slices. Each tail holds a slice's last min(h, rows) rows; walk back
+        # until h rows of the request, then fill from its seed window.
+        need = min(h, p.g_lo - layout.req_g0[p.req])  # request rows wanted
+        parts, got, j = [], 0, layout.rank - 1
+        while got < need and j >= 0:
+            take = min(h, slice_rows(j), need - got)
+            if take:
+                parts.append(tails[j][h - take:])
+                got += take
+            j -= 1
+        rows = torch.cat([conv_seed[p.req]] + parts[::-1], 0)
         return rows[-h:]
 
     conv_final = {}

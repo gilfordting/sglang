@@ -1179,14 +1179,14 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 backend="cute-dsl",
             )[0]
 
-        seed = {}
-        for p in layout.pieces:
-            if p.starts_req:
-                seed[p.req] = (
-                    ssm_pool[slots[p.req]].float()
-                    if prefix[p.req] > 0
-                    else torch.zeros(H, D, D, device=dev)
-                )
+        starts = [p.req for p in layout.pieces if p.starts_req]
+        seeded = [i for i in starts if prefix[i] > 0]
+        seed = {i: torch.zeros(H, D, D, device=dev) for i in starts if prefix[i] == 0}
+        if seeded:
+            rows = ssm_pool.index_select(
+                0, slots[torch.tensor(seeded, device=dev)]
+            ).float()
+            seed.update({i: rows[j] for j, i in enumerate(seeded)})
         out, finals = kda_cp_recurrence(
             kda_call, q, k, v, a, b, layout, seed, comm, world
         )
