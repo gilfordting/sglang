@@ -54,6 +54,42 @@ class TestTransportPlan(unittest.TestCase):
                     self.assertTrue(torch.equal(got, local[r]))
 
 
+class TestHaloTransport(unittest.TestCase):
+    def test_inbound_carries_the_window(self):
+        halo = 3
+        for total, size in CASES:
+            with self.subTest(total=total, size=size):
+                valid = _valid(total, size)
+                tokens = torch.arange(total)
+                local = [tokens[r::size] for r in range(size)]
+                plans = [
+                    build_transport_plan(
+                        total, size, r, valid, max(valid), "cpu", halo=halo
+                    )
+                    for r in range(size)
+                ]
+                sends = [
+                    list(
+                        torch.split(
+                            local[r].index_select(0, plans[r].in_send_index),
+                            plans[r].in_send_splits,
+                        )
+                    )
+                    for r in range(size)
+                ]
+                n = -(-total // size)
+                for s in range(size):
+                    recv = torch.cat([sends[r][s] for r in range(size)])
+                    p = plans[s]
+                    out = torch.empty(p.halo + p.n_contig, dtype=torch.long)
+                    out.index_copy_(0, p.in_recv_pos, recv)
+                    lo, hi = s * n, min((s + 1) * n, total)
+                    want = (
+                        tokens[max(0, lo - halo) : hi] if hi > lo else tokens[0:0]
+                    )
+                    self.assertTrue(torch.equal(out, want), (s, out, want))
+
+
 class TestLayouts(unittest.TestCase):
     def test_pieces_cover_every_token_once(self):
         for lens, size in [([16384], 8), ([100, 2, 3000, 1, 900, 4096], 8), ([5], 8)]:

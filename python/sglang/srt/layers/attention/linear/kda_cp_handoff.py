@@ -143,6 +143,7 @@ def kda_cp_conv(
     comm,
     world: int,
     split_size: int = 0,
+    halo_rows: Optional[torch.Tensor] = None,
 ):
     """Causal depthwise conv + SiLU on this rank's rows, with the cross-rank halo.
 
@@ -156,12 +157,14 @@ def kda_cp_conv(
     n_local, cdim = mixed_qkv.shape
     w = weight.shape[1]
     h = w - 1
-    tail = mixed_qkv.new_zeros((h, cdim))
-    rows_here = max(0, min(n_local, layout.total - layout.rank * n_local))
-    take = min(h, rows_here)
-    if take:
-        tail[h - take:] = mixed_qkv[rows_here - take:rows_here]
-    tails = comm.all_gather(tail, world)  # [world, h, cdim]: rows ending each slice
+    tails = None
+    if halo_rows is None:
+        tail = mixed_qkv.new_zeros((h, cdim))
+        rows_here = max(0, min(n_local, layout.total - layout.rank * n_local))
+        take = min(h, rows_here)
+        if take:
+            tail[h - take:] = mixed_qkv[rows_here - take:rows_here]
+        tails = comm.all_gather(tail, world)  # [world, h, cdim]: rows ending each slice
 
     def slice_rows(j: int) -> int:
         return max(0, min(layout.n_local, layout.total - j * layout.n_local))
@@ -174,6 +177,10 @@ def kda_cp_conv(
         # slices. Each tail holds a slice's last min(h, rows) rows; walk back
         # until h rows of the request, then fill from its seed window.
         need = min(h, p.g_lo - layout.req_g0[p.req])  # request rows wanted
+        if halo_rows is not None:
+            # The transport delivered the min(h, slice start) rows before it.
+            rows = torch.cat([conv_seed[p.req], halo_rows[halo_rows.shape[0] - need:]], 0)
+            return rows[-h:]
         parts, got, j = [], 0, layout.rank - 1
         while got < need and j >= 0:
             take = min(h, slice_rows(j), need - got)
@@ -390,12 +397,20 @@ def kda_cp_recurrence(
 
 @dataclass
 class TransportPlan:
-    send_splits: List[int]  # interleave -> contiguous, from this rank
+    # contiguous -> interleave (this rank's slice rows only)
+    send_splits: List[int]
     recv_splits: List[int]
     recv_pos: torch.Tensor  # contiguous slice position of each received row
     n_contig: int  # rows of this rank's contiguous slice
     n_local: int  # valid interleave rows on this rank
     n_local_padded: int
+    # interleave -> contiguous, extended by the `halo` tokens before the slice
+    # (the short conv's window), which may come from a rank further back
+    halo: int = 0
+    in_send_index: Optional[torch.Tensor] = None
+    in_send_splits: Optional[List[int]] = None
+    in_recv_splits: Optional[List[int]] = None
+    in_recv_pos: Optional[torch.Tensor] = None
 
 
 def _interleave_rows_in(r: int, lo: int, hi: int, C: int, valid: int) -> range:
@@ -407,10 +422,14 @@ def _interleave_rows_in(r: int, lo: int, hi: int, C: int, valid: int) -> range:
 
 def build_transport_plan(
     total_tokens: int, C: int, rank: int, per_rank_valid: Sequence[int],
-    n_local_padded: int, device,
+    n_local_padded: int, device, halo: int = 0,
 ) -> TransportPlan:
     n = -(-total_tokens // C)
     bounds = [(s * n, min((s + 1) * n, total_tokens)) for s in range(C)]
+    # Inbound ranges carry each non-empty slice's preceding `halo` tokens.
+    ext = [
+        (max(0, lo - halo) if hi > lo else lo, hi) for lo, hi in bounds
+    ]
     send = [len(_interleave_rows_in(rank, lo, hi, C, per_rank_valid[rank]))
             for lo, hi in bounds]
     lo, hi = bounds[rank]
@@ -419,13 +438,26 @@ def build_transport_plan(
         rows = _interleave_rows_in(r, lo, hi, C, per_rank_valid[r])
         recv.append(len(rows))
         pos.extend(i * C + r - lo for i in rows)
+    in_rows = [_interleave_rows_in(rank, a, b, C, per_rank_valid[rank]) for a, b in ext]
+    elo, ehi = ext[rank]
+    in_recv, in_pos = [], []
+    for r in range(C):
+        rows = _interleave_rows_in(r, elo, ehi, C, per_rank_valid[r])
+        in_recv.append(len(rows))
+        in_pos.extend(i * C + r - elo for i in rows)
+    to = lambda xs: torch.tensor(xs, dtype=torch.long).to(device, non_blocking=True)
     return TransportPlan(
-        send, recv, torch.tensor(pos, dtype=torch.long).to(device, non_blocking=True),
-        max(0, hi - lo), per_rank_valid[rank], n_local_padded,
+        send, recv, to(pos), max(0, hi - lo), per_rank_valid[rank], n_local_padded,
+        halo=lo - elo,
+        in_send_index=to([i for rows in in_rows for i in rows]),
+        in_send_splits=[len(rows) for rows in in_rows],
+        in_recv_splits=in_recv,
+        in_recv_pos=to(in_pos),
     )
 
 
 def interleave_to_contiguous(x: torch.Tensor, plan: TransportPlan, group) -> torch.Tensor:
+    """This rank's slice, preceded by its `plan.halo` window rows."""
     import torch.distributed as dist
 
     assert x.shape[0] >= plan.n_local == sum(plan.send_splits), (
@@ -433,13 +465,13 @@ def interleave_to_contiguous(x: torch.Tensor, plan: TransportPlan, group) -> tor
         tuple(x.shape), plan.n_local, plan.n_local_padded, plan.send_splits,
         plan.recv_splits,
     )
-    recv = x.new_empty((sum(plan.recv_splits), *x.shape[1:]))
+    recv = x.new_empty((sum(plan.in_recv_splits), *x.shape[1:]))
     dist.all_to_all_single(
-        recv, x[: plan.n_local].contiguous(), plan.recv_splits, plan.send_splits,
-        group=group,
+        recv, x.index_select(0, plan.in_send_index), plan.in_recv_splits,
+        plan.in_send_splits, group=group,
     )
-    out = x.new_empty((plan.n_contig, *x.shape[1:]))
-    return out.index_copy_(0, plan.recv_pos, recv)
+    out = x.new_empty((plan.halo + plan.n_contig, *x.shape[1:]))
+    return out.index_copy_(0, plan.in_recv_pos, recv)
 
 
 def contiguous_to_interleave(y: torch.Tensor, plan: TransportPlan, group) -> torch.Tensor:
@@ -451,3 +483,24 @@ def contiguous_to_interleave(y: torch.Tensor, plan: TransportPlan, group) -> tor
         plan.send_splits, plan.recv_splits, group=group,
     )
     return out
+
+
+# ---------------------------------------------------------------------------
+# Deferred final-state writes. Each layer's final states are summed over the CP
+# group asynchronously; the write into the replicated pools runs when the next
+# KDA layer starts (a whole MLA/MoE block later) or when the forward ends.
+
+_PENDING: List[tuple] = []
+
+
+def defer_final_states(work, apply) -> None:
+    drain_final_states()
+    _PENDING.append((work, apply))
+
+
+def drain_final_states() -> None:
+    while _PENDING:
+        work, apply = _PENDING.pop(0)
+        work.wait()
+        apply()
+

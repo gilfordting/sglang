@@ -1984,7 +1984,9 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         return out.view(num_tokens, hidden_size)
 
 
-def _kda_cp_plan(forward_batch: ForwardBatch, local_rows: Optional[int] = None):
+def _kda_cp_plan(
+    forward_batch: ForwardBatch, local_rows: Optional[int] = None, halo: int = 0
+):
     """The interleave <-> contiguous transport for KDA CP on a CP extend, else None.
 
     Built once per forward from the interleave metadata and cached on it."""
@@ -2025,6 +2027,7 @@ def _kda_cp_plan(forward_batch: ForwardBatch, local_rows: Optional[int] = None):
             valid,
             local_rows,
             forward_batch.input_ids.device,
+            halo=halo,
         )
         metadata._kda_cp_plan = (key, plan)
         if not getattr(_kda_cp_plan, "_logged", False):
@@ -2818,6 +2821,8 @@ class KimiK3DeltaAttention(nn.Module):
         if defer_f_b:
             self.attn._k3_deferred_f_b = False
         if not fused_onorm:
+            if kda_cp:  # the backend returned the slice rows, not the halo
+                g_proj_states = g_proj_states[_kda_cp_plan(forward_batch).halo :]
             norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
             core_attn_out = self.o_norm(core_attn_out, norm_gate)
         core_attn_out = core_attn_out.squeeze(0).flatten(-2)
@@ -2836,7 +2841,7 @@ class KimiK3DeltaAttention(nn.Module):
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
     ) -> torch.Tensor:
-        plan = _kda_cp_plan(forward_batch, hidden_states.shape[0])
+        plan = _kda_cp_plan(forward_batch, hidden_states.shape[0], self.conv_size - 1)
         if plan is not None:
             # KDA CP: this rank's interleave rows -> its contiguous slice, all
             # heads (replicated weights), then the complete o_proj output back.
@@ -3786,6 +3791,12 @@ class KimiK3LinearModel(nn.Module):
                         capture, num_tokens=layernorm_sp.sp_num_tokens()
                     )
                 aux_hidden_states.append(capture)
+        if envs.SGLANG_K3_KDA_CP.get():
+            from sglang.srt.layers.attention.linear.kda_cp_handoff import (
+                drain_final_states,
+            )
+
+            drain_final_states()
 
         if not self.pp_group.is_last_rank:
             if self.attn_bank is not None:

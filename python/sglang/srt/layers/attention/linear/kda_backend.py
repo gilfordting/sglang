@@ -1105,6 +1105,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
         from sglang.srt.layers.attention.linear.kda_cp_handoff import (
             CPComm,
             build_layouts,
+            defer_final_states,
             kda_cp_conv,
             kda_cp_recurrence,
         )
@@ -1141,6 +1142,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
             )
             for i in range(n_req)
         }
+        # The transport delivered `halo` window rows ahead of this slice.
+        halo = meta._kda_cp_plan[1].halo
+        halo_rows = mixed_qkv[:halo]
+        mixed_qkv, a, b = mixed_qkv[halo:], a[:, halo:], b[:, halo:]
         n_local = layout.n_local
         x = mixed_qkv
         if x.shape[0] < n_local:  # the last slice may be short; pad for the conv halo
@@ -1148,7 +1153,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
         equal = layer.q_dim == layer.k_dim == layer.v_dim
         conv_out, conv_final = kda_cp_conv(
             x, layer.conv_weights, layer.bias, layout, conv_seed, comm, world,
-            split_size=layer.q_dim if equal else 0,
+            split_size=layer.q_dim if equal else 0, halo_rows=halo_rows,
         )
         if equal:
             q, k, v = (t[: mixed_qkv.shape[0]] for t in conv_out)
@@ -1199,13 +1204,19 @@ class KDAAttnBackend(MambaAttnBackendBase):
             buf[i, :n_ssm] = st.reshape(-1)
         for i, cf in conv_final.items():
             buf[i, n_ssm:] = cf.reshape(-1).float()
-        torch.distributed.all_reduce(buf, group=group)
-        ssm_pool.index_copy_(
-            0, slots, buf[:, :n_ssm].view(n_req, H, D, D).to(ssm_pool.dtype)
-        )
-        conv_pool.index_copy_(
-            0, slots, buf[:, n_ssm:].view(n_req, *conv_pool.shape[1:]).to(conv_pool.dtype)
-        )
+        work = torch.distributed.all_reduce(buf, group=group, async_op=True)
+
+        def apply():
+            ssm_pool.index_copy_(
+                0, slots, buf[:, :n_ssm].view(n_req, H, D, D).to(ssm_pool.dtype)
+            )
+            conv_pool.index_copy_(
+                0,
+                slots,
+                buf[:, n_ssm:].view(n_req, *conv_pool.shape[1:]).to(conv_pool.dtype),
+            )
+
+        defer_final_states(work, apply)
         return out[:, : mixed_qkv.shape[0]]
 
     def forward_extend(
