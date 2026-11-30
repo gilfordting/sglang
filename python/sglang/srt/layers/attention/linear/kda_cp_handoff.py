@@ -26,6 +26,7 @@ passed in as ``kda_call``; the identity trick needs ``V == K``.
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence
 
@@ -112,11 +113,22 @@ class CPComm:
         return out
 
 
-def _cu(lengths: List[int], device) -> torch.Tensor:
+@functools.lru_cache(maxsize=256)
+def _cu_cached(lengths: tuple, device: str) -> torch.Tensor:
     out = torch.zeros(len(lengths) + 1, dtype=torch.int64)
     if lengths:
         out[1:] = torch.tensor(lengths, dtype=torch.int64).cumsum(0)
-    return out.to(device, non_blocking=True)
+    return out.to(device)
+
+
+def _cu(lengths: List[int], device) -> torch.Tensor:
+    """cu_seqlens; every KDA layer of a forward reuses the same few tables."""
+    return _cu_cached(tuple(int(x) for x in lengths), str(device))
+
+
+@functools.lru_cache(maxsize=256)
+def _span_index(spans: tuple, device: str) -> torch.Tensor:
+    return torch.cat([torch.arange(a, b) for a, b in spans]).to(device)
 
 
 def kda_cp_conv(
@@ -213,25 +225,27 @@ def kda_cp_recurrence(
 
     seed[req]: fp32 [H, V, K] entry state of each request starting on this rank
     (zeros for a fresh request).
+
+    Every kernel run happens before the hand-off. The output is affine in the
+    entry state: with ``S_t = X @ M_t + E_t``, ``o_t = S_t q_t`` splits into
+    the zero-seeded run's output plus ``X (M_t q_t)``, and ``M_t q_t`` is what
+    the identity-seeded ``v = 0`` run outputs. The piece continuing from the
+    left therefore finishes with one small batched GEMM once ``X`` is known.
     """
     device = q.device
     H, D = v.shape[2], v.shape[3]
     assert k.shape[-1] == D, "the identity trick needs V == K"
     out = torch.zeros_like(v)
     finals: Dict[int, torch.Tensor] = {}
-
     cont = layout.continuing_in()
-    cont_publishes = cont is not None and not cont.ends_req
 
-    # ---- pass A: request starts (real) + E/T of a through-going piece
-    spans, kinds = [], []
-    states = []
+    spans, kinds, states = [], [], []
     for p in layout.pieces:
         if p.starts_req:
             spans.append((p.lo, p.hi))
             kinds.append(("real", p))
             states.append(seed[p.req].float())
-    if cont_publishes:
+    if cont is not None:
         spans += [(cont.lo, cont.hi), (cont.lo, cont.hi)]
         kinds += [("E", cont), ("T", cont)]
         states += [
@@ -239,15 +253,13 @@ def kda_cp_recurrence(
             torch.eye(D, device=device).expand(H, D, D),
         ]
     pub = torch.zeros(2, H, D, D, device=device)
+    E = T = oE = oT = None
     if spans:
-        idx = torch.cat([torch.arange(a, b) for a, b in spans]).to(device)
+        idx = _span_index(tuple(spans), str(device))
         qa, ka, ga, ba = (t.index_select(1, idx) for t in (q, k, g, beta))
         va = v.index_select(1, idx)
-        row = 0
-        for (a, b), (kind, _) in zip(spans, kinds):
-            if kind == "T":
-                va[:, row:row + b - a].zero_()
-            row += b - a
+        if cont is not None:  # the T run is last: zero its values
+            va[:, va.shape[1] - (cont.hi - cont.lo):].zero_()
         oa, st = _varlen_call(
             kda_call, qa, ka, va, ga, ba,
             torch.stack(states).contiguous(), [b - a for a, b in spans],
@@ -261,28 +273,24 @@ def kda_cp_recurrence(
                 elif p is layout.last:
                     pub[0] = st[i]  # (exit, T = 0)
             elif kind == "E":
-                pub[0] = st[i]
+                E, oE = st[i], oa[:, row:row + b - a]
             else:
-                pub[1] = st[i]
+                T, oT = st[i], oa[:, row:row + b - a]
             row += b - a
+        if cont is not None and not cont.ends_req:
+            pub[0], pub[1] = E, T
 
-    # ---- hand-off
     gathered = comm.all_gather(pub, world)  # [world, 2, H, V, K]
 
-    # ---- pass B: the piece continuing from the left
     if cont is not None:
-        s = torch.zeros(H, D, D, device=device)
+        X = torch.zeros(H, D, D, device=device)
         for j in range(layout.req_start_rank[cont.req], layout.rank):
-            s = torch.baddbmm(gathered[j, 0], s, gathered[j, 1])
-        sl = slice(cont.lo, cont.hi)
-        ob, entry = _varlen_call(
-            kda_call, q[:, sl].contiguous(), k[:, sl].contiguous(),
-            v[:, sl].contiguous(), g[:, sl].contiguous(), beta[:, sl].contiguous(),
-            s.unsqueeze(0).contiguous(), [cont.hi - cont.lo],
-        )
-        out[:, cont.lo:cont.hi] = ob
+            X = torch.baddbmm(gathered[j, 0], X, gathered[j, 1])
+        # o = oE + X (M q): [H, V, K] x [L, H, K] -> [L, H, V]
+        corr = torch.einsum("hvk,lhk->lhv", X, oT[0].float())
+        out[0, cont.lo:cont.hi] = (oE[0].float() + corr).to(out.dtype)
         if cont.ends_req:
-            finals[cont.req] = entry[0]
+            finals[cont.req] = torch.baddbmm(E, X, T)
     return out, finals
 
 
