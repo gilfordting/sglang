@@ -284,3 +284,73 @@ def kda_cp_recurrence(
         if cont.ends_req:
             finals[cont.req] = entry[0]
     return out, finals
+
+
+# ---------------------------------------------------------------------------
+# Interleave CP rows <-> contiguous KDA slices.
+#
+# Interleave CP gives rank r the packed tokens r, r + C, r + 2C, ... (local row
+# i holds token i*C + r), padded to a common row count. KDA CP wants rank s to
+# hold the contiguous tokens [s*n, (s+1)*n), n = ceil(T / C). Rank r's rows
+# bound for each s form one contiguous run, so the send side needs no
+# permutation; the receive side interleaves its C sources by token position.
+
+
+@dataclass
+class TransportPlan:
+    send_splits: List[int]  # interleave -> contiguous, from this rank
+    recv_splits: List[int]
+    recv_pos: torch.Tensor  # contiguous slice position of each received row
+    n_contig: int  # rows of this rank's contiguous slice
+    n_local: int  # valid interleave rows on this rank
+    n_local_padded: int
+
+
+def _interleave_rows_in(r: int, lo: int, hi: int, C: int, valid: int) -> range:
+    """Local rows i of interleave rank r whose token i*C + r lies in [lo, hi)."""
+    i0 = max(0, -(-(lo - r) // C))
+    i1 = min(valid, max(0, -(-(hi - r) // C)))
+    return range(i0, max(i0, i1))
+
+
+def build_transport_plan(
+    total_tokens: int, C: int, rank: int, per_rank_valid: Sequence[int],
+    n_local_padded: int, device,
+) -> TransportPlan:
+    n = -(-total_tokens // C)
+    bounds = [(s * n, min((s + 1) * n, total_tokens)) for s in range(C)]
+    send = [len(_interleave_rows_in(rank, lo, hi, C, per_rank_valid[rank]))
+            for lo, hi in bounds]
+    lo, hi = bounds[rank]
+    recv, pos = [], []
+    for r in range(C):
+        rows = _interleave_rows_in(r, lo, hi, C, per_rank_valid[r])
+        recv.append(len(rows))
+        pos.extend(i * C + r - lo for i in rows)
+    return TransportPlan(
+        send, recv, torch.tensor(pos, dtype=torch.long).to(device, non_blocking=True),
+        max(0, hi - lo), per_rank_valid[rank], n_local_padded,
+    )
+
+
+def interleave_to_contiguous(x: torch.Tensor, plan: TransportPlan, group) -> torch.Tensor:
+    import torch.distributed as dist
+
+    recv = x.new_empty((sum(plan.recv_splits), *x.shape[1:]))
+    dist.all_to_all_single(
+        recv, x[: plan.n_local].contiguous(), plan.recv_splits, plan.send_splits,
+        group=group,
+    )
+    out = x.new_empty((plan.n_contig, *x.shape[1:]))
+    return out.index_copy_(0, plan.recv_pos, recv)
+
+
+def contiguous_to_interleave(y: torch.Tensor, plan: TransportPlan, group) -> torch.Tensor:
+    import torch.distributed as dist
+
+    out = y.new_zeros((plan.n_local_padded, *y.shape[1:]))
+    dist.all_to_all_single(
+        out[: plan.n_local], y.index_select(0, plan.recv_pos).contiguous(),
+        plan.send_splits, plan.recv_splits, group=group,
+    )
+    return out

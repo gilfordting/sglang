@@ -1984,6 +1984,44 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         return out.view(num_tokens, hidden_size)
 
 
+def _kda_cp_plan(forward_batch: ForwardBatch, local_rows: Optional[int] = None):
+    """The interleave <-> contiguous transport for KDA CP on a CP extend, else None.
+
+    Built once per forward from the interleave metadata and cached on it."""
+    if not envs.SGLANG_K3_KDA_CP.get():
+        return None
+    from sglang.srt.layers.cp.interleave import is_interleave_extend
+
+    if not is_interleave_extend(forward_batch):
+        return None
+    metadata = forward_batch.attn_cp_metadata
+    plan = getattr(metadata, "_kda_cp_plan", None)
+    if plan is None:
+        if local_rows is None:
+            return None
+        from sglang.srt.layers.attention.linear.kda_cp_handoff import (
+            build_transport_plan,
+        )
+
+        parallel = get_parallel()
+        total = metadata.total_seq_lens
+        assert total == sum(forward_batch.extend_seq_lens_cpu), (
+            "KDA CP needs an unpadded eager extend",
+            total,
+            forward_batch.extend_seq_lens_cpu,
+        )
+        plan = build_transport_plan(
+            total,
+            parallel.attn_cp_size,
+            parallel.attn_cp_rank,
+            metadata.per_rank_actual_token,
+            local_rows,
+            forward_batch.input_ids.device,
+        )
+        metadata._kda_cp_plan = plan
+    return plan
+
+
 class KimiK3DeltaAttention(nn.Module):
     """KDA attention; optional full-rank gate."""
 
@@ -2713,9 +2751,12 @@ class KimiK3DeltaAttention(nn.Module):
         zero_allocator: BumpAllocator,
     ) -> torch.Tensor:
         # Under interleave prefill CP the boundary hands the CP shards
-        # gathered rank-major; the recurrence needs sequence order.
+        # gathered rank-major; the recurrence needs sequence order. Under KDA
+        # CP forward() already moved this rank's rows to its contiguous slice.
         gathered_rows = hidden_states.shape[0]
-        hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
+        kda_cp = _kda_cp_plan(forward_batch) is not None
+        if not kda_cp:
+            hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
         defer_f_b = (
             self._kda_hip_fused_decode_ready and forward_batch.forward_mode.is_decode()
         )
@@ -2764,6 +2805,8 @@ class KimiK3DeltaAttention(nn.Module):
             norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
             core_attn_out = self.o_norm(core_attn_out, norm_gate)
         core_attn_out = core_attn_out.squeeze(0).flatten(-2)
+        if kda_cp:
+            return core_attn_out
         # Back to the boundary's interleave rows before o_proj, whose input is
         # narrower than its output; o_proj is row-wise.
         return cp_sequence_to_interleave_order(
@@ -2777,6 +2820,25 @@ class KimiK3DeltaAttention(nn.Module):
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
     ) -> torch.Tensor:
+        plan = _kda_cp_plan(forward_batch, hidden_states.shape[0])
+        if plan is not None:
+            # KDA CP: this rank's interleave rows -> its contiguous slice, all
+            # heads (replicated weights), then the complete o_proj output back.
+            from sglang.srt.layers.attention.linear.kda_cp_handoff import (
+                contiguous_to_interleave,
+                interleave_to_contiguous,
+            )
+
+            group = get_parallel().attn_cp_group.device_group
+            core_attn_out = self.forward_pre_o_proj(
+                hidden_states=interleave_to_contiguous(hidden_states, plan, group),
+                positions=positions,
+                forward_batch=forward_batch,
+                zero_allocator=zero_allocator,
+            )
+            return contiguous_to_interleave(
+                self.o_proj(core_attn_out)[0], plan, group
+            )
         core_attn_out = self.forward_pre_o_proj(
             hidden_states=hidden_states,
             positions=positions,

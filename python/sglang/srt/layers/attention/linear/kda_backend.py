@@ -49,6 +49,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_memory,
+    get_parallel,
     get_platform,
     get_spec,
     mamba_cache_chunk_size,
@@ -1086,6 +1087,119 @@ class KDAAttnBackend(MambaAttnBackendBase):
             [layer.q_dim, layer.k_dim, layer.v_dim], dim=-1
         )
 
+    def _forward_extend_kda_cp(
+        self,
+        layer: RadixLinearAttention,
+        forward_batch: ForwardBatch,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+    ) -> torch.Tensor:
+        """KDA CP prefill on this rank's contiguous slice (all heads).
+
+        Pools are replicated across CP ranks: seeds read locally, and the
+        final states of the requests ending on each rank are summed over the
+        CP group so every replica stores them."""
+        from flashinfer import kda as fi_kda
+
+        from sglang.srt.layers.attention.linear.kda_cp_handoff import (
+            CPComm,
+            build_layouts,
+            kda_cp_conv,
+            kda_cp_recurrence,
+        )
+
+        assert not self.forward_metadata.has_mamba_track_mask, (
+            "KDA CP does not snapshot prefix-cache states yet; use "
+            "--mamba-radix-cache-strategy no_buffer or --disable-radix-cache"
+        )
+        parallel = get_parallel()
+        world, rank = parallel.attn_cp_size, parallel.attn_cp_rank
+        group = parallel.attn_cp_group.device_group
+        meta = forward_batch.attn_cp_metadata
+        lens = [int(x) for x in forward_batch.extend_seq_lens_cpu]
+        layout = getattr(meta, "_kda_cp_layout", None)
+        if layout is None:
+            layout = meta._kda_cp_layout = build_layouts(lens, world)[rank]
+        comm = CPComm(group)
+        cache = self.state_layer_cache(layer.layer_id)
+        conv_pool, ssm_pool = cache.conv[0], cache.temporal
+        slots = self.forward_metadata.mamba_cache_indices.long()
+        prefix = [int(x) for x in forward_batch.extend_prefix_lens_cpu]
+        n_req = len(lens)
+        H, D = ssm_pool.shape[1], ssm_pool.shape[-1]
+        dev = mixed_qkv.device
+
+        has_prefix = any(p > 0 for p in prefix)
+        conv_rows = conv_pool.index_select(0, slots) if has_prefix else None
+        conv_seed = {
+            i: (
+                conv_rows[i]
+                if prefix[i] > 0
+                else mixed_qkv.new_zeros((conv_pool.shape[1], mixed_qkv.shape[1]))
+            )
+            for i in range(n_req)
+        }
+        n_local = layout.n_local
+        x = mixed_qkv
+        if x.shape[0] < n_local:  # the last slice may be short; pad for the conv halo
+            x = torch.cat([x, x.new_zeros((n_local - x.shape[0], x.shape[1]))], 0)
+        conv_out, conv_final = kda_cp_conv(
+            x, layer.conv_weights, layer.bias, layout, conv_seed, comm, world
+        )
+        conv_out = conv_out[: mixed_qkv.shape[0]]
+        q, k, v = conv_out.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
+        q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)
+        k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)
+        v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)
+        if a.ndim == 3:
+            a = a.unflatten(-1, (-1, layer.head_k_dim))
+        pad = n_local - q.shape[1]
+        if pad > 0:
+            z = lambda t: torch.cat([t, t.new_zeros((1, pad, *t.shape[2:]))], 1)
+            q, k, v, a, b = map(z, (q, k, v, a, b))
+        q, k, v, a, b = (t.contiguous() for t in (q, k, v, a, b))
+
+        A_log = layer.A_log.reshape(-1).float().contiguous()
+        dt_bias = layer.dt_bias.reshape(-1).float().contiguous()
+
+        def kda_call(q_, k_, v_, g_, b_, *, state, state_indices, cu_seqlens):
+            return fi_kda.recurrent_kda(
+                q=q_, k=k_, v=v_, g=g_, beta=b_, A_log=A_log, dt_bias=dt_bias,
+                initial_state=state, output_final_state=False,
+                use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True,
+                lower_bound=layer.lower_bound, cu_seqlens=cu_seqlens,
+                ssm_state_indices=state_indices, beta_is_logit=True,
+                backend="cute-dsl",
+            )[0]
+
+        seed = {}
+        for p in layout.pieces:
+            if p.starts_req:
+                seed[p.req] = (
+                    ssm_pool[slots[p.req]].float()
+                    if prefix[p.req] > 0
+                    else torch.zeros(H, D, D, device=dev)
+                )
+        out, finals = kda_cp_recurrence(
+            kda_call, q, k, v, a, b, layout, seed, comm, world
+        )
+
+        # Every replica stores every final state: one rank contributes each.
+        f_ssm = torch.zeros(n_req, H, D, D, device=dev)
+        f_conv = torch.zeros(
+            n_req, conv_pool.shape[1], conv_pool.shape[2], device=dev, dtype=torch.float32
+        )
+        for i, st in finals.items():
+            f_ssm[i] = st
+        for i, cf in conv_final.items():
+            f_conv[i] = cf.float()
+        torch.distributed.all_reduce(f_ssm, group=group)
+        torch.distributed.all_reduce(f_conv, group=group)
+        ssm_pool.index_copy_(0, slots, f_ssm.to(ssm_pool.dtype))
+        conv_pool.index_copy_(0, slots, f_conv.to(conv_pool.dtype))
+        return out[:, : mixed_qkv.shape[0]]
+
     def forward_extend(
         self,
         layer: RadixLinearAttention,
@@ -1119,6 +1233,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 )
                 core_attn_out = torch.cat((core_attn_out, pad), dim=1)
             return core_attn_out
+
+        cp_meta = getattr(forward_batch, "attn_cp_metadata", None)
+        if getattr(cp_meta, "_kda_cp_plan", None) is not None:
+            return self._forward_extend_kda_cp(layer, forward_batch, mixed_qkv, a, b)
 
         if self.prefill_graph_metadata is not None:
             # Breakable prefill CUDA graph bucket: host-free chain on static

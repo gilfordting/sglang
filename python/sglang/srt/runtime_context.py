@@ -477,8 +477,13 @@ _install_parallel_properties()
 def linear_attn_parallel_group() -> str:
     """The group linear attention partitions its heads over: the attention-TP
     group, or the TP group under CP-TP group sharing, where the attention-TP
-    group is one rank wide."""
-    return "tp" if get_parallel().enable_cp_tp_group_sharing else "attn_tp"
+    group is one rank wide. Under KDA CP (SGLANG_K3_KDA_CP) the heads are not
+    partitioned: that one-rank attention-TP group replicates them."""
+    if not get_parallel().enable_cp_tp_group_sharing:
+        return "attn_tp"
+    from sglang.srt.environ import envs
+
+    return "attn_tp" if envs.SGLANG_K3_KDA_CP.get() else "tp"
 
 
 def linear_attn_tp_size() -> int:
