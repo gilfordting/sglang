@@ -537,6 +537,8 @@ def warm_cp_collectives(cp_group) -> None:
     use, mid-serving, finds no memory left outside the KV pool and NCCL fails
     with "unhandled cuda error". Warming before the KV pool is sized counts
     those buffers as used memory instead."""
+    import torch.distributed as dist
+
     group = cp_group.device_group
     world = dist.get_world_size(group)
     if world <= 1:
