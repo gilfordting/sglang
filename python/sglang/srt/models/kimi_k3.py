@@ -2850,16 +2850,26 @@ class KimiK3DeltaAttention(nn.Module):
                 interleave_to_contiguous,
             )
 
+            from sglang.srt.layers.attention.linear.kda_cp_handoff import StageTimer
+
             group = get_parallel().attn_cp_group.device_group
+            t = StageTimer(f"L{self.layer_idx} module")
+            t.mark("start")
+            x = interleave_to_contiguous(hidden_states, plan, group)
+            t.mark("a2a_in")
             core_attn_out = self.forward_pre_o_proj(
-                hidden_states=interleave_to_contiguous(hidden_states, plan, group),
+                hidden_states=x,
                 positions=positions,
                 forward_batch=forward_batch,
                 zero_allocator=zero_allocator,
             )
-            return contiguous_to_interleave(
-                self.o_proj(core_attn_out)[0], plan, group
-            )
+            t.mark("pre_o_proj")
+            y = self.o_proj(core_attn_out)[0]
+            t.mark("o_proj")
+            out = contiguous_to_interleave(y, plan, group)
+            t.mark("a2a_out")
+            t.done(f"seqs={len(forward_batch.extend_seq_lens_cpu)} rows={x.shape[0]}")
+            return out
         core_attn_out = self.forward_pre_o_proj(
             hidden_states=hidden_states,
             positions=positions,

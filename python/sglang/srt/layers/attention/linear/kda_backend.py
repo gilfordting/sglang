@@ -1110,6 +1110,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
             kda_cp_recurrence,
         )
 
+        from sglang.srt.layers.attention.linear.kda_cp_handoff import StageTimer
+
+        timer = StageTimer(f"L{layer.layer_id} backend")
+        timer.mark("start")
         assert not self.forward_metadata.has_mamba_track_mask, (
             "KDA CP does not snapshot prefix-cache states yet; use "
             "--mamba-radix-cache-strategy no_buffer or --disable-radix-cache"
@@ -1150,6 +1154,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
         x = mixed_qkv
         if x.shape[0] < n_local:  # the last slice may be short; pad for the conv halo
             x = torch.cat([x, x.new_zeros((n_local - x.shape[0], x.shape[1]))], 0)
+        timer.mark("prep")
         equal = layer.q_dim == layer.k_dim == layer.v_dim
         conv_out, conv_final = kda_cp_conv(
             x, layer.conv_weights, layer.bias, layout, conv_seed, comm, world,
@@ -1192,9 +1197,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 0, slots[torch.tensor(seeded, device=dev)]
             ).float()
             seed.update({i: rows[j] for j, i in enumerate(seeded)})
+        timer.mark("conv")
         out, finals = kda_cp_recurrence(
             kda_call, q, k, v, a, b, layout, seed, comm, world
         )
+        timer.mark("recurrence")
 
         # Every replica stores every final state: one rank contributes each,
         # so one fp32 sum over the CP group carries both states.
@@ -1217,6 +1224,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
             )
 
         defer_final_states(work, apply)
+        timer.mark("finals")
+        timer.done(f"pieces={len(layout.pieces)} n_req={n_req}")
         return out[:, : mixed_qkv.shape[0]]
 
     def forward_extend(

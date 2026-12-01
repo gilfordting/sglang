@@ -504,3 +504,40 @@ def drain_final_states() -> None:
         work.wait()
         apply()
 
+
+# ---------------------------------------------------------------------------
+# Opt-in per-stage timing (SGLANG_KDA_CP_TIMING=1): CUDA events around each
+# stage, logged once per KDA layer for the first forwards that use them.
+
+import os as _os
+
+_TIMING = _os.environ.get("SGLANG_KDA_CP_TIMING", "0") == "1"
+_TIMING_LEFT = [int(_os.environ.get("SGLANG_KDA_CP_TIMING_LAYERS", "96"))]
+
+
+class StageTimer:
+    def __init__(self, tag: str):
+        self.on = _TIMING and _TIMING_LEFT[0] > 0
+        self.tag, self.marks = tag, []
+
+    def mark(self, name: str):
+        if self.on:
+            ev = torch.cuda.Event(enable_timing=True)
+            ev.record()
+            self.marks.append((name, ev))
+
+    def done(self, extra: str = ""):
+        if not self.on or len(self.marks) < 2:
+            return
+        _TIMING_LEFT[0] -= 1
+        torch.cuda.synchronize()
+        parts = [
+            f"{n}={a.elapsed_time(b):.3f}"
+            for (_, a), (n, b) in zip(self.marks, self.marks[1:])
+        ]
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "KDA CP timing %s %s %s", self.tag, " ".join(parts), extra
+        )
+
