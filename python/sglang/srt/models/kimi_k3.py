@@ -2462,6 +2462,45 @@ class KimiK3DeltaAttention(nn.Module):
             self.A_log.data.reshape(-1)[r * hs : (r + 1) * hs].reshape(1, 1, hs, 1).contiguous()
         )
         self.attn_tp.dt_bias = self.dt_bias.data.reshape(-1)[r * ps : (r + 1) * ps].contiguous()
+        self._prepare_tp_fused_decode(hs)
+
+    def _prepare_tp_fused_decode(self, heads: int) -> None:
+        """The fused KDA decode kernel's static inputs for the TP shard (the
+        same stash _prepare_fused_decode builds for the TP-sharded layer)."""
+        self._kda_tp_fused_decode_ready = False
+        layer = self.attn_tp
+        layer._k3_fused_decode_args = None
+        if _is_hip or not get_platform().is_cuda:
+            return
+        from sglang.kernels.ops.attention import kda_fused_decode
+
+        seg = heads * 128
+        w = layer.conv_weights
+        if (
+            heads not in kda_fused_decode.SUPPORTED_HEADS
+            or w is None
+            or tuple(w.shape) != (3 * seg, 4)
+            or w.dtype != torch.float32
+            or layer.A_log.dtype != torch.float32
+            or tuple(layer.dt_bias.shape) != (seg,)
+        ):
+            return
+        wt = w.t().contiguous()
+        conv_bias = (
+            layer.bias.float().contiguous()
+            if layer.bias is not None
+            else torch.zeros(3 * seg, dtype=torch.float32, device=w.device)
+        )
+        layer._k3_fused_decode_args = (
+            wt[:, :seg].contiguous(),
+            wt[:, seg : 2 * seg].contiguous(),
+            wt[:, 2 * seg :].contiguous(),
+            conv_bias,
+            layer.A_log.reshape(-1),
+            self.o_norm.weight.data.float().contiguous(),
+            float(self.o_norm.eps),
+        )
+        self._kda_tp_fused_decode_ready = True
 
     def _forward_kda_tp(self, hidden_states, forward_batch):
         """Upstream TP+SP KDA on this rank's head shard (short extends, decode)."""
@@ -2486,8 +2525,21 @@ class KimiK3DeltaAttention(nn.Module):
         if not forward_batch.logical_forward_mode.is_decode():
             forget_gate = forget_gate.unflatten(-1, (-1, self.head_dim)).unsqueeze(0)
         beta = beta.unsqueeze(0)
+        # Offer the output-norm gate to the fused decode / verify kernel, as
+        # forward_pre_o_proj does for the TP-sharded layer.
+        fused_onorm = getattr(self, "_kda_tp_fused_decode_ready", False) and (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+        )
+        if fused_onorm:
+            self.attn_tp._k3_onorm_gate = g_proj_states
+            self.attn_tp._k3_onorm_consumed = False
         core = self.attn_tp(forward_batch, mixed_qkv=qkv, a=forget_gate, b=beta)
-        core = self.o_norm(core, g_proj_states.unflatten(-1, (-1, self.head_dim)))
+        if fused_onorm:
+            self.attn_tp._k3_onorm_gate = None
+            fused_onorm = self.attn_tp._k3_onorm_consumed
+        if not fused_onorm:
+            core = self.o_norm(core, g_proj_states.unflatten(-1, (-1, self.head_dim)))
         core = core.squeeze(0).flatten(-2)
         if cp_extend:
             core = cp_sequence_to_interleave_order(
