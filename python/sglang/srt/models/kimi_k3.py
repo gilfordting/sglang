@@ -2470,7 +2470,7 @@ class KimiK3DeltaAttention(nn.Module):
         """This rank's TP head shard of the replicated KDA weights, for the
         TP path under KDA CP. With DWDP the in/out projections are the
         head-aligned shard DWDP stores (no copy); otherwise sliced copies."""
-        if not hasattr(self, "attn_tp"):
+        if not hasattr(self, "attn_tp") or self._kda_local:
             return
         par = get_parallel()
         r, n = par.tp_rank, par.tp_size
