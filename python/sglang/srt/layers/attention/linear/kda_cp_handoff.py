@@ -280,6 +280,24 @@ def _varlen_call(kda_call, q, k, v, g, beta, states, lengths):
     return out[:, :n_tok], states
 
 
+SINGLE_LAUNCH_MAX_ROWS = int(__import__("os").environ.get("SGLANG_KDA_CP_SINGLE_LAUNCH_ROWS", "4096"))
+_SEED_CACHE: Dict[tuple, torch.Tensor] = {}
+
+
+def _seed_zero(H: int, D: int, device, n: int = 1) -> torch.Tensor:
+    key = ("zero", H, D, str(device), n)
+    if key not in _SEED_CACHE:
+        _SEED_CACHE[key] = torch.zeros(n, H, D, D, device=device)
+    return _SEED_CACHE[key]
+
+
+def _seed_eye(H: int, D: int, device) -> torch.Tensor:
+    key = ("eye", H, D, str(device))
+    if key not in _SEED_CACHE:
+        _SEED_CACHE[key] = torch.eye(D, device=device).expand(1, H, D, D).contiguous()
+    return _SEED_CACHE[key]
+
+
 def kda_cp_recurrence(
     kda_call: KDACall,
     q: torch.Tensor,
@@ -329,16 +347,32 @@ def kda_cp_recurrence(
     pub = torch.zeros(2, H, D, D, device=device)
     E = T = oE = oT = None
     if len(spans) == 2 and kinds[0][0] == "E":
-        # The common case: the slice is one piece of one request. Two launches
-        # on the same inputs (no copies): from zero with v, from I with v = 0.
+        # The common case: the slice is one piece of one request. Long slices
+        # take two launches on the same inputs (no copies): from zero with v,
+        # from I with v = 0. Short slices are host-bound, so they take one
+        # launch over a copied pair of pseudo-sequences instead.
         sl = slice(cont.lo, cont.hi)
         L = cont.hi - cont.lo
         qs, ks, vs, gs, bs = (t[:, sl] for t in (q, k, v, g, beta))
-        oE, stE = _varlen_call(kda_call, qs, ks, vs, gs, bs, states[0][None].clone(), [L])
-        oT, stT = _varlen_call(
-            kda_call, qs, ks, torch.zeros_like(vs), gs, bs, states[1][None].contiguous(), [L]
-        )
-        E, T = stE[0], stT[0]
+        if L > SINGLE_LAUNCH_MAX_ROWS:
+            oE, stE = _varlen_call(
+                kda_call, qs, ks, vs, gs, bs, _seed_zero(H, D, device, 1).clone(), [L]
+            )
+            oT, stT = _varlen_call(
+                kda_call, qs, ks, torch.zeros_like(vs), gs, bs,
+                _seed_eye(H, D, device).clone(), [L],
+            )
+            E, T = stE[0], stT[0]
+        else:
+            dup = lambda t: torch.cat([t, t], 1)
+            va = vs.new_empty((1, 2 * L, *vs.shape[2:]))
+            va[:, :L].copy_(vs)
+            va[:, L:].zero_()
+            st0 = torch.cat([_seed_zero(H, D, device, 1), _seed_eye(H, D, device)], 0)
+            oa, st = _varlen_call(
+                kda_call, dup(qs), dup(ks), va, dup(gs), dup(bs), st0, [L, L]
+            )
+            oE, oT, E, T = oa[:, :L], oa[:, L:], st[0], st[1]
         if not cont.ends_req:
             pub[0], pub[1] = E, T
         spans = []
