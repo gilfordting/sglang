@@ -1991,6 +1991,41 @@ _KDA_CP_MIN_ROWS = int(os.environ.get("SGLANG_KDA_CP_MIN_ROWS", "4096"))
 _KDA_CP_MIN_REQ_TOKENS = int(os.environ.get("SGLANG_KDA_CP_MIN_REQ_TOKENS", "32768"))
 
 
+# The CP group's name once symmetric-memory async-TP is set up for the KDA
+# TP path (SGLANG_K3_KDA_ASYNC_TP), else None.
+_KDA_ASYNC_TP_GROUP: List[Optional[str]] = [None]
+
+
+def _setup_kda_async_tp() -> None:
+    """Enable torch symmetric memory on the CP group and reserve the fused
+    ops' workspace at load time, before the KV pool is sized."""
+    from torch.distributed import _symmetric_memory as symm_mem
+
+    from sglang.srt.runtime_context import get_schedule
+
+    group = get_parallel().attn_cp_group
+    name = group.device_group.group_name
+    symm_mem.enable_symm_mem_for_group(name)
+    sched = get_schedule()
+    tokens = max(sched.chunked_prefill_size or 0, sched.max_prefill_tokens or 0, 8192)
+    rows = -(-tokens // group.world_size) * group.world_size + 64 * group.world_size
+    hidden = 7168
+    # fused_all_gather_matmul stages the gathered A (rows x hidden bf16) in the
+    # workspace; fused_matmul_reduce_scatter the full-rows partials.
+    symm_mem.get_symm_mem_workspace(name, min_size=rows * hidden * 2 * 2)
+    _KDA_ASYNC_TP_GROUP[0] = name
+
+
+def _kda_local_tp() -> bool:
+    """SGLANG_K3_KDA_LOCAL_TP: KDA under prefill CP runs TP on its own head shard
+    over local rows and owns its collectives (see _forward_kda_tp)."""
+    return (
+        envs.SGLANG_K3_KDA_LOCAL_TP.get()
+        and not envs.SGLANG_K3_KDA_CP.get()
+        and get_parallel().enable_cp_tp_group_sharing
+    )
+
+
 def _kda_cp_long(forward_batch: ForwardBatch) -> bool:
     """Whether this forward runs KDA CP on the replicated heads (a long
     interleave CP extend); the same answer on every rank."""
@@ -2410,6 +2445,9 @@ class KimiK3DeltaAttention(nn.Module):
                 head_v_dim=self.head_v_dim,
             )
             self.attn_tp.lower_bound = self.attn.lower_bound
+        self._kda_local = _kda_local_tp()
+        if self._kda_local:
+            self.attn_tp = self.attn  # the layer's own TP head shard
         self._kda_fused_decode_ready = False
         self._kda_hip_fused_decode_ready = False
         if sp_moe:
@@ -2473,6 +2511,35 @@ class KimiK3DeltaAttention(nn.Module):
         self.attn_tp.dt_bias = self.dt_bias.data.reshape(-1)[r * ps : (r + 1) * ps].contiguous()
         self._prepare_tp_fused_decode(hs)
 
+    def build_kda_local_tp(self) -> None:
+        """The TP path's weights for SGLANG_K3_KDA_LOCAL_TP: the layer's own
+        head-sharded projections (no copy)."""
+        if not self._kda_local:
+            return
+        if not self.use_full_rank_gate or self._qkvg_gate_float_shard:
+            raise ValueError("SGLANG_K3_KDA_LOCAL_TP covers the BF16 full-rank-gate K3 KDA layer")
+        w_qkvg = self.fused_qkvg_proj.weight
+        if w_qkvg.dtype != torch.bfloat16 or self.o_proj.weight.dtype != torch.bfloat16:
+            raise ValueError("SGLANG_K3_KDA_LOCAL_TP needs BF16 KDA projections")
+        ps = w_qkvg.shape[0] // 4
+        if self._bfa_w is not None:
+            w_bfa, n_fa, n_b = self._bfa_w, self._bfa_fa_size, self._bfa_b_size
+        else:
+            w_fa, w_b = self.f_a_proj.weight.data, self.b_proj.weight.data
+            pad = (-(w_fa.shape[0] + w_b.shape[0])) % 8
+            w_bfa = torch.cat([w_fa, w_b, w_fa.new_zeros((pad, w_fa.shape[1]))]).contiguous()
+            n_fa, n_b = w_fa.shape[0], w_b.shape[0]
+        self.kda_cp_tp = SimpleNamespace(
+            qkvg=SimpleNamespace(weight=w_qkvg),
+            o=SimpleNamespace(weight=self.o_proj.weight),
+            w_bfa=w_bfa,
+            n_fa=n_fa,
+            n_b=n_b,
+            w_fb=self.f_b_proj.weight,
+            split=[3 * ps, ps],
+        )
+        self._kda_tp_fused_decode_ready = self._kda_fused_decode_ready
+
     def _prepare_tp_fused_decode(self, heads: int) -> None:
         """The fused KDA decode kernel's static inputs for the TP shard (the
         same stash _prepare_fused_decode builds for the TP-sharded layer)."""
@@ -2527,15 +2594,31 @@ class KimiK3DeltaAttention(nn.Module):
         t.on = t.on and cp_extend and len(forward_batch.extend_seq_lens_cpu or ()) >= 2
         t.mark("start")
         local_rows = hidden_states.shape[0]
-        x = hidden_states
-        if cp_extend:
-            x = attn_cp_interleave_gather(hidden_states)
-            t.mark("gather")
-            x = cp_interleave_to_sequence_order(x, forward_batch)
-            t.mark("reorder")
-        qkv, g_proj_states, beta, forget_gate = self._kda_tp_in_proj(x)
-        t.mark("in_proj")
-        del x  # the gathered rows (N x hidden) are dead past the in-proj
+        async_tp = cp_extend and _KDA_ASYNC_TP_GROUP[0] is not None
+        if async_tp:
+            # All-gather fused into the in-projection GEMMs (rank-major rows,
+            # as attn_cp_interleave_gather), then sequence order on the
+            # narrower outputs.
+            qkvg, bfa = torch.ops.symm_mem.fused_all_gather_matmul(
+                hidden_states.contiguous(), [w.qkvg.weight.t(), w.w_bfa.t()], 0,
+                _KDA_ASYNC_TP_GROUP[0], return_A=False,
+            )[1]
+            qkvg = cp_interleave_to_sequence_order(qkvg, forward_batch)
+            bfa = cp_interleave_to_sequence_order(bfa, forward_batch)
+            qkv, g_proj_states = torch.split(qkvg, w.split, dim=-1)
+            beta = bfa[..., w.n_fa : w.n_fa + w.n_b]
+            forget_gate = torch.nn.functional.linear(bfa[..., : w.n_fa], w.w_fb)
+            t.mark("in_proj")
+        else:
+            x = hidden_states
+            if cp_extend:
+                x = attn_cp_interleave_gather(hidden_states)
+                t.mark("gather")
+                x = cp_interleave_to_sequence_order(x, forward_batch)
+                t.mark("reorder")
+            qkv, g_proj_states, beta, forget_gate = self._kda_tp_in_proj(x)
+            t.mark("in_proj")
+            del x  # the gathered rows (N x hidden) are dead past the in-proj
         if not forward_batch.logical_forward_mode.is_decode():
             forget_gate = forget_gate.unflatten(-1, (-1, self.head_dim)).unsqueeze(0)
         beta = beta.unsqueeze(0)
@@ -2561,6 +2644,13 @@ class KimiK3DeltaAttention(nn.Module):
                 core, forward_batch, local_rows * par.attn_cp_size
             )
             t.mark("onorm_reorder")
+            if async_tp:
+                out = torch.ops.symm_mem.fused_matmul_reduce_scatter(
+                    core.contiguous(), w.o.weight.t(), "sum", 0, _KDA_ASYNC_TP_GROUP[0]
+                )
+                t.mark("o_proj_rs")
+                t.done(f"rows={local_rows}")
+                return out
             partial = self.o_proj.quant_method.apply(w.o, core)
             t.mark("o_proj")
             out = partial.new_empty((local_rows, partial.shape[1]))
@@ -3053,7 +3143,9 @@ class KimiK3DeltaAttention(nn.Module):
     ) -> torch.Tensor:
         # Decide the path before building the transport plan: the backend
         # takes its KDA CP branch whenever the batch carries a plan.
-        if self.kda_cp_tp is not None and not _kda_cp_long(forward_batch):
+        if self.kda_cp_tp is not None and (
+            self._kda_local or not _kda_cp_long(forward_batch)
+        ):
             return self._forward_kda_tp(hidden_states, forward_batch)
         plan = _kda_cp_plan(forward_batch, hidden_states.shape[0], self.conv_size - 1)
         if plan is not None:
@@ -3478,7 +3570,11 @@ def _stage_facts(
                 else bank.ffn_update
             ),
         )
-    if config.is_kda_layer(layer_idx) and linear_attn_parallel_group() == "tp":
+    if (
+        config.is_kda_layer(layer_idx)
+        and linear_attn_parallel_group() == "tp"
+        and not _kda_local_tp()
+    ):
         # KDA heads span the TP group (the group the layer constructor
         # partitions them over), which is the prefill-CP group: the layer
         # reads full context and its output sums over TP.
@@ -4678,6 +4774,7 @@ class KimiK3LinearForCausalLM(nn.Module):
                 layer.self_attn._merge_bfa_weights()
                 layer.self_attn._prepare_fused_decode()
                 layer.self_attn.build_kda_cp_tp_shard(self.model.kda_dwdp)
+                layer.self_attn.build_kda_local_tp()
             if (
                 isinstance(layer.self_attn, KimiK3MLAAttention)
                 and layer.self_attn.indexer is not None
@@ -4692,6 +4789,12 @@ class KimiK3LinearForCausalLM(nn.Module):
             )
 
             warm_cp_collectives(get_parallel().attn_cp_group)
+        if (
+            _kda_local_tp()
+            and envs.SGLANG_K3_KDA_ASYNC_TP.get()
+            and get_parallel().attn_cp_size > 1
+        ):
+            _setup_kda_async_tp()
 
         for layer in self.model.layers:
             if isinstance(layer, PPMissingLayer) or not isinstance(

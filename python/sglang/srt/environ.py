@@ -2714,6 +2714,13 @@ class Envs:
     # Benchmarking only: allow --kda-dwdp-size on a colocated (non-PD) server;
     # every decode step then re-gathers the sharded KDA weights.
     SGLANG_KDA_DWDP_COLOCATED = EnvBool(False)
+    # Under prefill CP (CP-TP group sharing), run KDA's TP math on the layer's own
+    # head shard over local rows, owning its all-gather / reduce-scatter instead of
+    # the stage boundary (no weight replication).
+    SGLANG_K3_KDA_LOCAL_TP = EnvBool(False)
+    # With SGLANG_K3_KDA_LOCAL_TP: fuse that all-gather into the in-projection GEMM
+    # and the reduce-scatter into o_proj (torch symmetric-memory async-TP).
+    SGLANG_K3_KDA_ASYNC_TP = EnvBool(False)
     # DCP MLA decode: push each peer's head partials straight into its
     # CustomAllReduceV2 push slot and combine by LSE in one kernel, in place of
     # the pack + all-to-all + combine (W_UV-before-reduce path, 128-wide heads).
