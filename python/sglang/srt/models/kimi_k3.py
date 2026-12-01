@@ -2528,6 +2528,7 @@ class KimiK3DeltaAttention(nn.Module):
                 attn_cp_interleave_gather(hidden_states), forward_batch
             )
         qkv, g_proj_states, beta, forget_gate = self._kda_tp_in_proj(x)
+        del x  # the gathered rows (N x hidden) are dead past the in-proj
         if not forward_batch.logical_forward_mode.is_decode():
             forget_gate = forget_gate.unflatten(-1, (-1, self.head_dim)).unsqueeze(0)
         beta = beta.unsqueeze(0)
