@@ -119,6 +119,24 @@ class DwdpWeights:
         in_w.weight_loader = load_in_proj
         out_w.weight_loader = load_out_proj
 
+    def tp_shard_views(self, layer_idx: int):
+        """(in-proj [blocks * rows, cols], out-proj [rows, cols]) of this rank's
+        shard: the head-aligned TP slice, read in place for TP compute."""
+        u = self._unit_index[layer_idx]
+        store = self._store
+        layout = store.layouts[u]
+        in_pieces = [i for i, pc in enumerate(layout.pieces) if pc.param == 0]
+        out_pieces = [i for i, pc in enumerate(layout.pieces) if pc.param == 1]
+        first = layout.pieces[in_pieces[0]]
+        rows = sum(layout.pieces[i].rows for i in in_pieces)
+        last = layout.pieces[in_pieces[-1]]
+        assert last.shard_offset + last.rows * last.cols - first.shard_offset == rows * first.cols, (
+            "DWDP in-proj pieces are not contiguous in the shard"
+        )
+        start = store._unit_offset[u] + first.shard_offset
+        w_in = store.shard[start : start + rows * first.cols].view(rows, first.cols)
+        return w_in, store._piece(u, out_pieces[0])
+
     def build(self) -> None:
         if self._store is None:
             raise RuntimeError(f"DWDP {self.name}: no layer was bound")
@@ -221,8 +239,13 @@ class KdaDwdp:
 
     # Eager breaks, so a gather may stay in flight across captured prefill graph segments.
     @eager_on_graph
-    def on_layer_start(self, layer_idx: int) -> None:
+    def on_layer_start(self, layer_idx: int, skip_kda: bool = False) -> None:
+        # skip_kda: this forward runs KDA on the TP shard (KDA CP's short
+        # path) and does not read the gathered KDA weights. A whole forward
+        # skips together, so the KDA gather pipeline resumes intact.
         for w in self._families:
+            if w is self.kda and skip_kda:
+                continue
             if w.needs_layer_hook(layer_idx):
                 w.on_layer_start(layer_idx)
 

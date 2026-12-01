@@ -491,6 +491,18 @@ def linear_attn_tp_size() -> int:
     return getattr(get_parallel(), f"{linear_attn_parallel_group()}_size")
 
 
+def linear_attn_state_tp_size() -> int:
+    """The width the linear-attention state pools are head-sharded over. Under
+    KDA CP the compute heads are replicated but the pools stay TP-sharded, so
+    the TP path, decode and PD transfers read them as without KDA CP."""
+    if get_parallel().enable_cp_tp_group_sharing:
+        from sglang.srt.environ import envs
+
+        if envs.SGLANG_K3_KDA_CP.get():
+            return get_parallel().tp_size
+    return linear_attn_tp_size()
+
+
 def linear_attn_tp_rank() -> int:
     """This rank's index in ``linear_attn_parallel_group()``."""
     return getattr(get_parallel(), f"{linear_attn_parallel_group()}_rank")

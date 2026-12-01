@@ -65,6 +65,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
     get_serving,
+    linear_attn_state_tp_size,
     linear_attn_tp_size,
     max_prefill_buffer_tokens,
 )
@@ -472,7 +473,7 @@ class CommonKVManager(BaseKVManager):
         # pairs with: attention TP, or the TP group under CP-TP group sharing,
         # where the GDN heads are partitioned over it and QSA/PLE state is whole
         # on every rank. KV heads keep following attention TP.
-        self.state_tp_size = linear_attn_tp_size()
+        self.state_tp_size = linear_attn_state_tp_size()
         self.dcp_size = parallel.attn_dcp_size
         self.dcp_rank = parallel.attn_dcp_rank
         self.attn_dp_size = parallel.attn_dp_size

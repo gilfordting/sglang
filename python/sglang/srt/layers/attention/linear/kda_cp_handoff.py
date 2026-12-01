@@ -445,6 +445,7 @@ class TransportPlan:
     in_send_splits: Optional[List[int]] = None
     in_recv_splits: Optional[List[int]] = None
     in_recv_pos: Optional[torch.Tensor] = None
+    n_contig_max: int = 0  # rows of the longest slice, ceil(T / C)
 
 
 def _interleave_rows_in(r: int, lo: int, hi: int, C: int, valid: int) -> range:
@@ -487,6 +488,7 @@ def build_transport_plan(
         in_send_splits=[len(rows) for rows in in_rows],
         in_recv_splits=in_recv,
         in_recv_pos=to(in_pos),
+        n_contig_max=n,
     )
 
 

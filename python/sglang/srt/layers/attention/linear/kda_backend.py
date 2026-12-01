@@ -1097,9 +1097,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
     ) -> torch.Tensor:
         """KDA CP prefill on this rank's contiguous slice (all heads).
 
-        Pools are replicated across CP ranks: seeds read locally, and the
-        final states of the requests ending on each rank are summed over the
-        CP group so every replica stores them."""
+        The state pools stay TP head-sharded: seeds of carried requests are
+        all-gathered by head, and final states reduce-scattered by head."""
         from flashinfer import kda as fi_kda
 
         from sglang.srt.layers.attention.linear.kda_cp_handoff import (
@@ -1133,17 +1132,42 @@ class KDAAttnBackend(MambaAttnBackendBase):
         slots = self.forward_metadata.mamba_cache_indices.long()
         prefix = [int(x) for x in forward_batch.extend_prefix_lens_cpu]
         n_req = len(lens)
-        H, D = ssm_pool.shape[1], ssm_pool.shape[-1]
+        # The pools hold this rank's TP head shard; the compute is full-head.
+        Hs, D = ssm_pool.shape[1], ssm_pool.shape[-1]
+        H = Hs * world
+        W1, cs = conv_pool.shape[1], conv_pool.shape[2]
+        n_ssm, n_conv = Hs * D * D, W1 * cs
         dev = mixed_qkv.device
 
-        has_prefix = any(p > 0 for p in prefix)
-        conv_rows = conv_pool.index_select(0, slots) if has_prefix else None
-        conv_seed = {
-            i: (
-                conv_rows[i]
-                if prefix[i] > 0
-                else mixed_qkv.new_zeros((conv_pool.shape[1], mixed_qkv.shape[1]))
+        def conv_full(shards):  # [world, n, W1, cs] -> [n, W1, 3 * world * cs/3]
+            n = shards.shape[1]
+            return (
+                shards.view(world, n, W1, 3, cs // 3).permute(1, 2, 3, 0, 4).reshape(n, W1, 3 * cs * world // 3)
             )
+
+        # Seeds of requests with a carried prefix: gather their head shards.
+        seeded_all = [i for i in range(n_req) if prefix[i] > 0]
+        seed_full, conv_seed_full = {}, {}
+        if seeded_all:
+            idx = slots[torch.tensor(seeded_all, device=dev)]
+            packed = torch.cat(
+                [
+                    ssm_pool.index_select(0, idx).float().reshape(len(idx), -1),
+                    conv_pool.index_select(0, idx).float().reshape(len(idx), -1),
+                ],
+                1,
+            )
+            g = packed.new_empty((world, *packed.shape))
+            torch.distributed.all_gather_into_tensor(g, packed, group=group)
+            ssm_g = g[:, :, :n_ssm].reshape(world, len(idx), Hs, D, D)
+            ssm_g = ssm_g.permute(1, 0, 2, 3, 4).reshape(len(idx), H, D, D)
+            conv_g = conv_full(g[:, :, n_ssm:].reshape(world, len(idx), W1, cs))
+            for j, i in enumerate(seeded_all):
+                seed_full[i], conv_seed_full[i] = ssm_g[j], conv_g[j].to(mixed_qkv.dtype)
+        conv_seed = {
+            i: conv_seed_full.get(i)
+            if i in conv_seed_full
+            else mixed_qkv.new_zeros((W1, mixed_qkv.shape[1]))
             for i in range(n_req)
         }
         # The transport delivered `halo` window rows ahead of this slice.
@@ -1190,37 +1214,38 @@ class KDAAttnBackend(MambaAttnBackendBase):
             )[0]
 
         starts = [p.req for p in layout.pieces if p.starts_req]
-        seeded = [i for i in starts if prefix[i] > 0]
-        seed = {i: torch.zeros(H, D, D, device=dev) for i in starts if prefix[i] == 0}
-        if seeded:
-            rows = ssm_pool.index_select(
-                0, slots[torch.tensor(seeded, device=dev)]
-            ).float()
-            seed.update({i: rows[j] for j, i in enumerate(seeded)})
+        seed = {
+            i: seed_full[i] if i in seed_full else torch.zeros(H, D, D, device=dev)
+            for i in starts
+        }
         timer.mark("conv")
         out, finals = kda_cp_recurrence(
             kda_call, q, k, v, a, b, layout, seed, comm, world
         )
         timer.mark("recurrence")
 
-        # Every replica stores every final state: one rank contributes each,
-        # so one fp32 sum over the CP group carries both states.
-        n_ssm, n_conv = H * D * D, conv_pool.shape[1] * conv_pool.shape[2]
-        buf = torch.zeros(n_req, n_ssm + n_conv, device=dev, dtype=torch.float32)
+        # Each final state is complete on one rank; a reduce-scatter over the
+        # head dimension (chunk r = rank r's head shard) lands every rank's
+        # shard in its pool. One fp32 buffer carries the ssm and conv states.
+        buf = torch.zeros(world, n_req, n_ssm + n_conv, device=dev, dtype=torch.float32)
         for i, st in finals.items():
-            buf[i, :n_ssm] = st.reshape(-1)
+            buf[:, i, :n_ssm] = st.reshape(world, -1)
         for i, cf in conv_final.items():
-            buf[i, n_ssm:] = cf.reshape(-1).float()
-        work = torch.distributed.all_reduce(buf, group=group, async_op=True)
+            # [W1, 3 * world * cs/3] -> chunk r holds rank r's q|k|v columns
+            buf[:, i, n_ssm:] = (
+                cf.float().view(W1, 3, world, cs // 3).permute(2, 0, 1, 3).reshape(world, -1)
+            )
+        mine = buf.new_empty((n_req, n_ssm + n_conv))
+        work = torch.distributed.reduce_scatter_tensor(
+            mine, buf.view(world * n_req, -1), group=group, async_op=True
+        )
 
         def apply():
             ssm_pool.index_copy_(
-                0, slots, buf[:, :n_ssm].view(n_req, H, D, D).to(ssm_pool.dtype)
+                0, slots, mine[:, :n_ssm].view(n_req, Hs, D, D).to(ssm_pool.dtype)
             )
             conv_pool.index_copy_(
-                0,
-                slots,
-                buf[:, n_ssm:].view(n_req, *conv_pool.shape[1:]).to(conv_pool.dtype),
+                0, slots, mine[:, n_ssm:].view(n_req, W1, cs).to(conv_pool.dtype)
             )
 
         defer_final_states(work, apply)

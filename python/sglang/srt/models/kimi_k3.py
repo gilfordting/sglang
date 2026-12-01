@@ -11,6 +11,7 @@ import re
 from array import array
 from collections.abc import Iterable
 from functools import cached_property
+import os
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
@@ -1984,6 +1985,30 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         return out.view(num_tokens, hidden_size)
 
 
+# Extends whose contiguous KDA slices are shorter than this many rows per rank
+# take the TP path: KDA CP pays off only on long slices.
+_KDA_CP_MIN_ROWS = int(os.environ.get("SGLANG_KDA_CP_MIN_ROWS", "4096"))
+_KDA_CP_MIN_REQ_TOKENS = int(os.environ.get("SGLANG_KDA_CP_MIN_REQ_TOKENS", "32768"))
+
+
+def _kda_cp_long(forward_batch: ForwardBatch) -> bool:
+    """Whether this forward runs KDA CP on the replicated heads (a long
+    interleave CP extend); the same answer on every rank."""
+    if not envs.SGLANG_K3_KDA_CP.get():
+        return True  # replicated KDA heads are read on every forward
+    from sglang.srt.layers.cp.interleave import is_interleave_extend
+
+    if not is_interleave_extend(forward_batch):
+        return False
+    total = forward_batch.attn_cp_metadata.total_seq_lens
+    # Packed short requests parallelize TP's recurrence across sequences;
+    # the hand-off wins on one long request per forward.
+    return (
+        -(-total // get_parallel().attn_cp_size) >= _KDA_CP_MIN_ROWS
+        and max(forward_batch.extend_seq_lens_cpu) >= _KDA_CP_MIN_REQ_TOKENS
+    )
+
+
 def _kda_cp_plan(
     forward_batch: ForwardBatch, local_rows: Optional[int] = None, halo: int = 0
 ):
@@ -2369,6 +2394,22 @@ class KimiK3DeltaAttention(nn.Module):
         self.attn.lower_bound = config.linear_attn_config.get("gate_lower_bound", None)
         # Set by _prepare_fused_decode() once weights are loaded.
         self.attn._k3_fused_decode_args = None
+        # KDA CP replicates the heads for long prefills; short extends, decode
+        # and verify run TP over this rank's head shard against the TP-sharded
+        # state pools (build_kda_cp_tp_shard fills the weights after loading).
+        self.kda_cp_tp = None
+        if envs.SGLANG_K3_KDA_CP.get() and get_parallel().enable_cp_tp_group_sharing:
+            tp = get_parallel().tp_size
+            self.attn_tp = RadixLinearAttention(
+                layer_id=self.layer_idx,
+                num_q_heads=self.num_k_heads // tp,
+                num_k_heads=self.num_k_heads // tp,
+                num_v_heads=self.num_v_heads // tp,
+                head_q_dim=self.head_k_dim,
+                head_k_dim=self.head_k_dim,
+                head_v_dim=self.head_v_dim,
+            )
+            self.attn_tp.lower_bound = self.attn.lower_bound
         self._kda_fused_decode_ready = False
         self._kda_hip_fused_decode_ready = False
         if sp_moe:
@@ -2386,6 +2427,81 @@ class KimiK3DeltaAttention(nn.Module):
                 in_proj=self.fused_qkvg_proj,
                 out_proj=self.o_proj,
             )
+
+    def build_kda_cp_tp_shard(self, dwdp=None) -> None:
+        """This rank's TP head shard of the replicated KDA weights, for the
+        TP path under KDA CP. With DWDP the in/out projections are the
+        head-aligned shard DWDP stores (no copy); otherwise sliced copies."""
+        if not hasattr(self, "attn_tp"):
+            return
+        par = get_parallel()
+        r, n = par.tp_rank, par.tp_size
+        P = self.head_dim * self.num_heads
+        ps, hs = P // n, self.num_heads // n
+        rows = lambda w, blocks: torch.cat(
+            [w[b * P + r * ps : b * P + (r + 1) * ps] for b in range(blocks)]
+        ).contiguous()
+        if dwdp is not None:
+            w_qkvg, w_o = dwdp.kda.tp_shard_views(self.layer_idx)
+        else:
+            w_qkvg = rows(self.fused_qkvg_proj.weight.data, 4)
+            w_o = self.o_proj.weight.data[:, r * ps : (r + 1) * ps].contiguous()
+        conv = self.qkv_conv1d.weight.data.squeeze(1)
+        self.kda_cp_tp = SimpleNamespace(
+            w_qkvg=w_qkvg,
+            w_o=w_o,
+            w_b=self.b_proj.weight.data[r * hs : (r + 1) * hs].contiguous(),
+            w_fa=self.f_a_proj.weight.data,
+            w_fb=self.f_b_proj.weight.data[r * ps : (r + 1) * ps].contiguous(),
+            split=[3 * ps, ps],
+        )
+        self.attn_tp.conv_weights = rows(conv, 3)
+        bias = self.qkv_conv1d.bias
+        self.attn_tp.bias = None if bias is None else rows(bias.data, 3)
+        self.attn_tp.A_log = (
+            self.A_log.data.reshape(-1)[r * hs : (r + 1) * hs].reshape(1, 1, hs, 1).contiguous()
+        )
+        self.attn_tp.dt_bias = self.dt_bias.data.reshape(-1)[r * ps : (r + 1) * ps].contiguous()
+
+    def _forward_kda_tp(self, hidden_states, forward_batch):
+        """Upstream TP+SP KDA on this rank's head shard (short extends, decode)."""
+        from sglang.srt.layers.cp.interleave import (
+            attn_cp_interleave_gather,
+            is_interleave_extend,
+        )
+
+        w = self.kda_cp_tp
+        par = get_parallel()
+        cp_extend = is_interleave_extend(forward_batch)
+        local_rows = hidden_states.shape[0]
+        x = hidden_states
+        if cp_extend:
+            x = cp_interleave_to_sequence_order(
+                attn_cp_interleave_gather(hidden_states), forward_batch
+            )
+        qkvg = x @ w.w_qkvg.t()
+        qkv, g_proj_states = torch.split(qkvg, w.split, dim=-1)
+        beta = x @ w.w_b.t()
+        forget_gate = (x @ w.w_fa.t()) @ w.w_fb.t()
+        if not forward_batch.logical_forward_mode.is_decode():
+            forget_gate = forget_gate.unflatten(-1, (-1, self.head_dim)).unsqueeze(0)
+        beta = beta.unsqueeze(0)
+        core = self.attn_tp(forward_batch, mixed_qkv=qkv, a=forget_gate, b=beta)
+        core = self.o_norm(core, g_proj_states.unflatten(-1, (-1, self.head_dim)))
+        core = core.squeeze(0).flatten(-2)
+        if cp_extend:
+            core = cp_sequence_to_interleave_order(
+                core, forward_batch, local_rows * par.attn_cp_size
+            )
+            partial = core @ w.w_o.t()
+            out = partial.new_empty((local_rows, partial.shape[1]))
+            torch.distributed.reduce_scatter_tensor(
+                out, partial.contiguous(), group=par.attn_cp_group.device_group
+            )
+            return out
+        out = core @ w.w_o.t()
+        torch.distributed.all_reduce(out, group=par.tp_group.device_group)
+        return out
 
     def forward_qkvbfg(self, hidden_states: torch.Tensor):
         qkv, _ = self.qkv_proj(hidden_states)
@@ -2842,6 +2958,8 @@ class KimiK3DeltaAttention(nn.Module):
         zero_allocator: BumpAllocator,
     ) -> torch.Tensor:
         plan = _kda_cp_plan(forward_batch, hidden_states.shape[0], self.conv_size - 1)
+        if self.kda_cp_tp is not None and not _kda_cp_long(forward_batch):
+            return self._forward_kda_tp(hidden_states, forward_batch)
         if plan is not None:
             # KDA CP: this rank's interleave rows -> its contiguous slice, all
             # heads (replicated weights), then the complete o_proj output back.
@@ -3523,7 +3641,9 @@ class KimiK3DecoderLayer(nn.Module):
         capture_gathered: Optional[AuxHiddenStateAccumulator] = None,
     ) -> torch.Tensor:
         if self._kda_dwdp is not None:
-            self._kda_dwdp.on_layer_start(self.layer_idx)
+            self._kda_dwdp.on_layer_start(
+                self.layer_idx, skip_kda=not _kda_cp_long(forward_batch)
+            )
         hidden_states = self.attn_boundary.prepare(
             hidden_states, forward_batch, capture_gathered=capture_gathered
         )
@@ -4434,6 +4554,7 @@ class KimiK3LinearForCausalLM(nn.Module):
             if isinstance(layer.self_attn, KimiK3DeltaAttention):
                 layer.self_attn._merge_bfa_weights()
                 layer.self_attn._prepare_fused_decode()
+                layer.self_attn.build_kda_cp_tp_shard(self.model.kda_dwdp)
             if (
                 isinstance(layer.self_attn, KimiK3MLAAttention)
                 and layer.self_attn.indexer is not None
