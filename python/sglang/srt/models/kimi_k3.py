@@ -2521,13 +2521,20 @@ class KimiK3DeltaAttention(nn.Module):
         w = self.kda_cp_tp
         par = get_parallel()
         cp_extend = is_interleave_extend(forward_batch)
+        from sglang.srt.layers.attention.linear.kda_cp_handoff import StageTimer
+
+        t = StageTimer(f"L{self.layer_idx} kda_tp")
+        t.on = t.on and cp_extend and len(forward_batch.extend_seq_lens_cpu or ()) >= 2
+        t.mark("start")
         local_rows = hidden_states.shape[0]
         x = hidden_states
         if cp_extend:
-            x = cp_interleave_to_sequence_order(
-                attn_cp_interleave_gather(hidden_states), forward_batch
-            )
+            x = attn_cp_interleave_gather(hidden_states)
+            t.mark("gather")
+            x = cp_interleave_to_sequence_order(x, forward_batch)
+            t.mark("reorder")
         qkv, g_proj_states, beta, forget_gate = self._kda_tp_in_proj(x)
+        t.mark("in_proj")
         del x  # the gathered rows (N x hidden) are dead past the in-proj
         if not forward_batch.logical_forward_mode.is_decode():
             forget_gate = forget_gate.unflatten(-1, (-1, self.head_dim)).unsqueeze(0)
@@ -2542,6 +2549,7 @@ class KimiK3DeltaAttention(nn.Module):
             self.attn_tp._k3_onorm_gate = g_proj_states
             self.attn_tp._k3_onorm_consumed = False
         core = self.attn_tp(forward_batch, mixed_qkv=qkv, a=forget_gate, b=beta)
+        t.mark("kda")
         if fused_onorm:
             self.attn_tp._k3_onorm_gate = None
             fused_onorm = self.attn_tp._k3_onorm_consumed
@@ -2552,9 +2560,13 @@ class KimiK3DeltaAttention(nn.Module):
             core = cp_sequence_to_interleave_order(
                 core, forward_batch, local_rows * par.attn_cp_size
             )
+            t.mark("onorm_reorder")
             partial = self.o_proj.quant_method.apply(w.o, core)
+            t.mark("o_proj")
             out = partial.new_empty((local_rows, partial.shape[1]))
             par.attn_cp_group.reduce_scatter_tensor(out, partial.contiguous())
+            t.mark("rs")
+            t.done(f"rows={local_rows}")
             return out
         # Graph-capturable coordinator collective (decode / verify replay it).
         return par.tp_group.all_reduce(self.o_proj.quant_method.apply(w.o, core))
@@ -3724,6 +3736,15 @@ class KimiK3DecoderLayer(nn.Module):
         zero_allocator: BumpAllocator,
         capture_gathered: Optional[AuxHiddenStateAccumulator] = None,
     ) -> torch.Tensor:
+        from sglang.srt.layers.attention.linear.kda_cp_handoff import StageTimer
+
+        # Opt-in (SGLANG_KDA_CP_TIMING=1) per-stage layer timing on packed
+        # (multi-request) extends.
+        t = StageTimer(f"L{self.layer_idx} {type(self.self_attn).__name__}")
+        t.on = t.on and forward_batch.forward_mode.is_extend() and (
+            len(forward_batch.extend_seq_lens_cpu or ()) >= 2
+        )
+        t.mark("start")
         dwdp_active = self._kda_dwdp is not None and (
             self._kda_dwdp.shared is not None or _kda_cp_long(forward_batch)
         )
@@ -3734,13 +3755,18 @@ class KimiK3DecoderLayer(nn.Module):
         hidden_states = self.attn_boundary.prepare(
             hidden_states, forward_batch, capture_gathered=capture_gathered
         )
+        t.mark("attn_prep")
         hidden_states = self._run_self_attn(
             hidden_states, positions, forward_batch, zero_allocator
         )
+        t.mark("attn")
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        t.mark("attn_fin")
         if dwdp_active:
             self._kda_dwdp.wait_issued()
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        t.mark("ffn_prep")
+        self._stage_timer = t
         if isinstance(self.mlp, KimiK3MoE) and self.mlp._use_mega_moe:
             if is_interleave_extend(forward_batch):
                 from sglang.srt.layers.cp.base import get_cp_strategy
@@ -3770,7 +3796,12 @@ class KimiK3DecoderLayer(nn.Module):
             hidden_states = self.mlp(hidden_states, cp_shard_rows=True)
         else:
             hidden_states = self.mlp(hidden_states)
-        return self.ffn_boundary.finish(hidden_states, forward_batch)
+        t = self._stage_timer
+        t.mark("ffn")
+        hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
+        t.mark("ffn_fin")
+        t.done(f"seqs={len(forward_batch.extend_seq_lens_cpu or ())} rows={hidden_states.shape[0]}")
+        return hidden_states
 
 
 class KimiK3LinearModel(nn.Module):
