@@ -2495,13 +2495,10 @@ class KimiK3DeltaAttention(nn.Module):
             )
             partial = core @ w.w_o.t()
             out = partial.new_empty((local_rows, partial.shape[1]))
-            torch.distributed.reduce_scatter_tensor(
-                out, partial.contiguous(), group=par.attn_cp_group.device_group
-            )
+            par.attn_cp_group.reduce_scatter_tensor(out, partial.contiguous())
             return out
-        out = core @ w.w_o.t()
-        torch.distributed.all_reduce(out, group=par.tp_group.device_group)
-        return out
+        # Graph-capturable coordinator collective (decode / verify replay it).
+        return par.tp_group.all_reduce(core @ w.w_o.t())
 
     def forward_qkvbfg(self, hidden_states: torch.Tensor):
         qkv, _ = self.qkv_proj(hidden_states)
