@@ -529,6 +529,44 @@ def contiguous_to_interleave(y: torch.Tensor, plan: TransportPlan, group) -> tor
 _PENDING: List[tuple] = []
 
 
+def warm_cp_collectives(cp_group) -> None:
+    """Initialize the CP group's NCCL communicator and every collective KDA CP
+    issues on it (all-gather, all-to-all, reduce-scatter, async
+    reduce-scatter) at load time. torch creates the communicator and its
+    buffers lazily on first use; under a high --mem-fraction-static that first
+    use, mid-serving, finds no memory left outside the KV pool and NCCL fails
+    with "unhandled cuda error". Warming before the KV pool is sized counts
+    those buffers as used memory instead."""
+    group = cp_group.device_group
+    world = dist.get_world_size(group)
+    if world <= 1:
+        return
+    dev = torch.device("cuda", torch.cuda.current_device())
+    x = torch.ones(world * 8, 128, device=dev, dtype=torch.bfloat16)
+    out = torch.empty(world * world * 8, 128, device=dev, dtype=torch.bfloat16)
+    dist.all_gather_into_tensor(out, x, group=group)
+    y = torch.empty_like(x)
+    dist.all_to_all_single(y, x, group=group)
+    # Uneven splits take the same grouped send/recv path the transport uses:
+    # every rank sends peer j (j % 2 + 1) rows, so it receives (rank % 2 + 1)
+    # from each peer.
+    rank = dist.get_rank(group)
+    send = [j % 2 + 1 for j in range(world)]
+    recv = torch.empty(world * (rank % 2 + 1), 128, device=dev, dtype=torch.bfloat16)
+    dist.all_to_all_single(
+        recv, x[: sum(send)], output_split_sizes=[rank % 2 + 1] * world,
+        input_split_sizes=send, group=group,
+    )
+    mine = torch.empty(8, 128, device=dev, dtype=torch.bfloat16)
+    dist.reduce_scatter_tensor(mine, x, group=group, async_op=True).wait()
+    f = torch.ones(world * 8, 128, device=dev, dtype=torch.float32)
+    dist.all_gather_into_tensor(
+        torch.empty(world * world * 8, 128, device=dev, dtype=torch.float32), f, group=group
+    )
+    cp_group.reduce_scatter_tensor(mine, x)
+    torch.cuda.synchronize()
+
+
 def defer_final_states(work, apply) -> None:
     drain_final_states()
     _PENDING.append((work, apply))

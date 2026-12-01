@@ -4686,6 +4686,13 @@ class KimiK3LinearForCausalLM(nn.Module):
                 # MI355X, 140k keys: ~0.6 ms/layer unsplit at 512 rows vs ~0.16 ms at 64
                 layer.self_attn.indexer.tp_split_min_rows = 64 if _is_gfx95 else 1024
 
+        if envs.SGLANG_K3_KDA_CP.get() and get_parallel().attn_cp_size > 1:
+            from sglang.srt.layers.attention.linear.kda_cp_handoff import (
+                warm_cp_collectives,
+            )
+
+            warm_cp_collectives(get_parallel().attn_cp_group)
+
         for layer in self.model.layers:
             if isinstance(layer, PPMissingLayer) or not isinstance(
                 layer.self_attn, KimiK3DeltaAttention
