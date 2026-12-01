@@ -2954,9 +2954,11 @@ class KimiK3DeltaAttention(nn.Module):
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
     ) -> torch.Tensor:
-        plan = _kda_cp_plan(forward_batch, hidden_states.shape[0], self.conv_size - 1)
+        # Decide the path before building the transport plan: the backend
+        # takes its KDA CP branch whenever the batch carries a plan.
         if self.kda_cp_tp is not None and not _kda_cp_long(forward_batch):
             return self._forward_kda_tp(hidden_states, forward_batch)
+        plan = _kda_cp_plan(forward_batch, hidden_states.shape[0], self.conv_size - 1)
         if plan is not None:
             # KDA CP: this rank's interleave rows -> its contiguous slice, all
             # heads (replicated weights), then the complete o_proj output back.
