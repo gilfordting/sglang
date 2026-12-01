@@ -305,7 +305,8 @@ def handle_kda_dwdp(server_args: Any):
             f"(got {hf_config.architectures[0]})."
         )
     graph = cfg.cuda_graph_config
-    for phase in ("prefill", "decode"):
+    # Under KDA CP decode runs KDA on the TP shard and never gathers.
+    for phase in ("prefill",) if kda_cp else ("prefill", "decode"):
         if graph is not None and getattr(graph, phase).backend == Backend.FULL:
             raise ValueError(
                 "--kda-dwdp-size issues its layer-weight gathers between graph "

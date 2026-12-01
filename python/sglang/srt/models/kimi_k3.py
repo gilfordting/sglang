@@ -3639,7 +3639,10 @@ class KimiK3DecoderLayer(nn.Module):
         zero_allocator: BumpAllocator,
         capture_gathered: Optional[AuxHiddenStateAccumulator] = None,
     ) -> torch.Tensor:
-        if self._kda_dwdp is not None:
+        dwdp_active = self._kda_dwdp is not None and (
+            self._kda_dwdp.shared is not None or _kda_cp_long(forward_batch)
+        )
+        if dwdp_active:
             self._kda_dwdp.on_layer_start(
                 self.layer_idx, skip_kda=not _kda_cp_long(forward_batch)
             )
@@ -3650,7 +3653,7 @@ class KimiK3DecoderLayer(nn.Module):
             hidden_states, positions, forward_batch, zero_allocator
         )
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        if self._kda_dwdp is not None:
+        if dwdp_active:
             self._kda_dwdp.wait_issued()
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
         if isinstance(self.mlp, KimiK3MoE) and self.mlp._use_mega_moe:
@@ -3774,8 +3777,13 @@ class KimiK3LinearModel(nn.Module):
         dwdp_size = get_parallel().kda_dwdp_size
         if dwdp_size is not None:
             num_layers = config.num_hidden_layers
+            # Under KDA CP, DWDP shards only the KDA projections: decode and
+            # short extends run KDA on the TP shard and never gather, so the
+            # replicated shared experts stay as without DWDP.
             shard_shared = (
-                _replicates_shared_experts() and (config.num_shared_experts or 0) > 0
+                _replicates_shared_experts()
+                and (config.num_shared_experts or 0) > 0
+                and not envs.SGLANG_K3_KDA_CP.get()
             )
             self.kda_dwdp = KdaDwdp(
                 group_size=dwdp_size,
