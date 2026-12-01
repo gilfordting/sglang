@@ -2447,11 +2447,20 @@ class KimiK3DeltaAttention(nn.Module):
             w_qkvg = rows(self.fused_qkvg_proj.weight.data, 4)
             w_o = self.o_proj.weight.data[:, r * ps : (r + 1) * ps].contiguous()
         conv = self.qkv_conv1d.weight.data.squeeze(1)
+        w_fa = self.f_a_proj.weight.data
+        w_b = self.b_proj.weight.data[r * hs : (r + 1) * hs]
+        # [f_a | b | pad]: one tiny GEMV for both, as _merge_bfa_weights builds
+        # for the TP-sharded layer (rows padded to 8 for aligned output rows).
+        pad = (-(w_fa.shape[0] + hs)) % 8
+        w_bfa = torch.cat([w_fa, w_b, w_fa.new_zeros((pad, w_fa.shape[1]))]).contiguous()
         self.kda_cp_tp = SimpleNamespace(
-            w_qkvg=w_qkvg,
-            w_o=w_o,
-            w_b=self.b_proj.weight.data[r * hs : (r + 1) * hs].contiguous(),
-            w_fa=self.f_a_proj.weight.data,
+            # Stand-in layers so the projections take the same BF16 GEMM
+            # backend dispatch (quant_method.apply) as the TP-sharded layer.
+            qkvg=SimpleNamespace(weight=w_qkvg),
+            o=SimpleNamespace(weight=w_o),
+            w_bfa=w_bfa,
+            n_fa=w_fa.shape[0],
+            n_b=hs,
             w_fb=self.f_b_proj.weight.data[r * ps : (r + 1) * ps].contiguous(),
             split=[3 * ps, ps],
         )
@@ -2518,10 +2527,7 @@ class KimiK3DeltaAttention(nn.Module):
             x = cp_interleave_to_sequence_order(
                 attn_cp_interleave_gather(hidden_states), forward_batch
             )
-        qkvg = x @ w.w_qkvg.t()
-        qkv, g_proj_states = torch.split(qkvg, w.split, dim=-1)
-        beta = x @ w.w_b.t()
-        forget_gate = (x @ w.w_fa.t()) @ w.w_fb.t()
+        qkv, g_proj_states, beta, forget_gate = self._kda_tp_in_proj(x)
         if not forward_batch.logical_forward_mode.is_decode():
             forget_gate = forget_gate.unflatten(-1, (-1, self.head_dim)).unsqueeze(0)
         beta = beta.unsqueeze(0)
@@ -2545,12 +2551,38 @@ class KimiK3DeltaAttention(nn.Module):
             core = cp_sequence_to_interleave_order(
                 core, forward_batch, local_rows * par.attn_cp_size
             )
-            partial = core @ w.w_o.t()
+            partial = self.o_proj.quant_method.apply(w.o, core)
             out = partial.new_empty((local_rows, partial.shape[1]))
             par.attn_cp_group.reduce_scatter_tensor(out, partial.contiguous())
             return out
         # Graph-capturable coordinator collective (decode / verify replay it).
-        return par.tp_group.all_reduce(core @ w.w_o.t())
+        return par.tp_group.all_reduce(self.o_proj.quant_method.apply(w.o, core))
+
+    def _kda_tp_in_proj(self, x):
+        """The TP shard's in-projections: the wide [q,k,v,g] GEMM, and the
+        [f_a | b] + f_b tiny GEMVs on the side stream under graph capture (they
+        read only x), as forward_qkvbfg_fused does for the TP-sharded layer."""
+        from sglang.kernels.ops.gemm import kimi_k3_tiny_gemm as gemm
+
+        w = self.kda_cp_tp
+
+        def side():
+            bfa = gemm(x, w.w_bfa)
+            return bfa[..., w.n_fa : w.n_fa + w.n_b], gemm(bfa[..., : w.n_fa], w.w_fb)
+
+        alt = self._bfa_alt_stream
+        if alt is not None and get_is_capture_mode() and 0 < x.shape[0] <= self._bfa_bs_limit:
+            cur = torch.cuda.current_stream()
+            alt.wait_stream(cur)
+            qkvg = self.fused_qkvg_proj.quant_method.apply(w.qkvg, x)
+            with torch.cuda.stream(alt):
+                beta, forget_gate = side()
+            cur.wait_stream(alt)
+        else:
+            qkvg = self.fused_qkvg_proj.quant_method.apply(w.qkvg, x)
+            beta, forget_gate = side()
+        qkv, g_proj_states = torch.split(qkvg, w.split, dim=-1)
+        return qkv, g_proj_states, beta, forget_gate
 
     def forward_qkvbfg(self, hidden_states: torch.Tensor):
         qkv, _ = self.qkv_proj(hidden_states)
