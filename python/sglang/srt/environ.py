@@ -2711,6 +2711,9 @@ class Envs:
     # (layers/attention/linear/kda_cp_handoff.py) instead of all-gathering the
     # sequence. Prefill-only experiment; decode runs the replicated heads.
     SGLANG_K3_KDA_CP = EnvBool(False)
+    # Benchmarking only: allow --kda-dwdp-size on a colocated (non-PD) server;
+    # every decode step then re-gathers the sharded KDA weights.
+    SGLANG_KDA_DWDP_COLOCATED = EnvBool(False)
     # DCP MLA decode: push each peer's head partials straight into its
     # CustomAllReduceV2 push slot and combine by LSE in one kernel, in place of
     # the pack + all-to-all + combine (W_UV-before-reduce path, 128-wide heads).

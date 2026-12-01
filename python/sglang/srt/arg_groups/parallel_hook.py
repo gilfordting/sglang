@@ -249,7 +249,11 @@ def handle_kda_dwdp(server_args: Any):
     # Under KDA CP the KDA heads are replicated over the CP (= TP) group, the
     # same layout DWDP shards for attention DP.
     kda_cp = bool(envs.SGLANG_K3_KDA_CP.get()) and bool(cfg.enable_prefill_cp)
-    if cfg.disaggregation_mode != "prefill" and not kda_cp:
+    if (
+        cfg.disaggregation_mode != "prefill"
+        and not kda_cp
+        and not envs.SGLANG_KDA_DWDP_COLOCATED.get()
+    ):
         raise ValueError(
             "--kda-dwdp-size runs on PD prefill workers only "
             f"(--disaggregation-mode prefill; got {cfg.disaggregation_mode!r}): a "
