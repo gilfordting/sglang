@@ -2721,6 +2721,9 @@ class Envs:
     # With SGLANG_K3_KDA_LOCAL_TP: fuse that all-gather into the in-projection GEMM
     # and the reduce-scatter into o_proj (torch symmetric-memory async-TP).
     SGLANG_K3_KDA_ASYNC_TP = EnvBool(False)
+    # With SGLANG_K3_KDA_LOCAL_TP: block-FP8 (128x128, UE8M0 scales) [q,k,v,g] and
+    # o_proj weights, per-token-group FP8 activations, DeepGEMM; frees the BF16 copies.
+    SGLANG_K3_KDA_FP8_PROJ = EnvBool(False)
     # DCP MLA decode: push each peer's head partials straight into its
     # CustomAllReduceV2 push slot and combine by LSE in one kernel, in place of
     # the pack + all-to-all + combine (W_UV-before-reduce path, 128-wide heads).

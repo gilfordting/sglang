@@ -2016,6 +2016,21 @@ def _setup_kda_async_tp() -> None:
     _KDA_ASYNC_TP_GROUP[0] = name
 
 
+def _kda_fp8_linear(x: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor) -> torch.Tensor:
+    """x @ W^T with W in block FP8 (128x128, UE8M0 scales): per-token-group FP8
+    activations and DeepGEMM, BF16 out (SGLANG_K3_KDA_FP8_PROJ)."""
+    from sglang.kernels.ops.gemm.fp8_kernel import w8a8_block_fp8_matmul_deepgemm
+    from sglang.kernels.ops.quantization.fp8_kernel import (
+        sglang_per_token_group_quant_fp8,
+    )
+
+    x_q, x_s = sglang_per_token_group_quant_fp8(
+        x.contiguous(), 128, column_major_scales=True, scale_tma_aligned=True,
+        scale_ue8m0=True,
+    )
+    return w8a8_block_fp8_matmul_deepgemm(x_q, w_q, x_s, w_s, [128, 128], torch.bfloat16)
+
+
 def _kda_local_tp() -> bool:
     """SGLANG_K3_KDA_LOCAL_TP: KDA under prefill CP runs TP on its own head shard
     over local rows and owns its collectives (see _forward_kda_tp)."""
@@ -2501,6 +2516,7 @@ class KimiK3DeltaAttention(nn.Module):
             n_b=hs,
             w_fb=self.f_b_proj.weight.data[r * ps : (r + 1) * ps].contiguous(),
             split=[3 * ps, ps],
+            fp8=None,
         )
         self.attn_tp.conv_weights = rows(conv, 3)
         bias = self.qkv_conv1d.bias
@@ -2537,8 +2553,26 @@ class KimiK3DeltaAttention(nn.Module):
             n_b=n_b,
             w_fb=self.f_b_proj.weight,
             split=[3 * ps, ps],
+            fp8=None,
         )
         self._kda_tp_fused_decode_ready = self._kda_fused_decode_ready
+        if envs.SGLANG_K3_KDA_FP8_PROJ.get() and not envs.SGLANG_K3_KDA_ASYNC_TP.get():
+            from sglang.srt.layers.quantization.fp8_utils import per_block_cast_to_fp8
+
+            qkvg_q, qkvg_s = per_block_cast_to_fp8(w_qkvg.data)
+            o_q, o_s = per_block_cast_to_fp8(self.o_proj.weight.data)
+            self.kda_cp_tp.fp8 = SimpleNamespace(qkvg=(qkvg_q, qkvg_s), o=(o_q, o_s))
+            # The BF16 copies are no longer read on this path.
+            empty = w_qkvg.data.new_empty(0)
+            self.fused_qkvg_proj.weight.data = empty
+            self.o_proj.weight.data = empty
+            # Compile DeepGEMM's kernels for decode-graph and prefill row
+            # counts now, not inside a graph capture.
+            hidden = qkvg_q.shape[1]
+            for m in (1, 2, 4, 8, 16, 24, 32, 48, 64, 128, 1024, 8192):
+                xx = torch.zeros(m, hidden, device=qkvg_q.device, dtype=torch.bfloat16)
+                core = _kda_fp8_linear(xx, qkvg_q, qkvg_s)[:, : o_q.shape[1]]
+                _kda_fp8_linear(core, o_q, o_s)
 
     def _prepare_tp_fused_decode(self, heads: int) -> None:
         """The fused KDA decode kernel's static inputs for the TP shard (the
@@ -2651,7 +2685,11 @@ class KimiK3DeltaAttention(nn.Module):
                 t.mark("o_proj_rs")
                 t.done(f"rows={local_rows}")
                 return out
-            partial = self.o_proj.quant_method.apply(w.o, core)
+            partial = (
+                _kda_fp8_linear(core, *w.fp8.o)
+                if w.fp8 is not None
+                else self.o_proj.quant_method.apply(w.o, core)
+            )
             t.mark("o_proj")
             out = partial.new_empty((local_rows, partial.shape[1]))
             par.attn_cp_group.reduce_scatter_tensor(out, partial.contiguous())
@@ -2659,7 +2697,12 @@ class KimiK3DeltaAttention(nn.Module):
             t.done(f"rows={local_rows}")
             return out
         # Graph-capturable coordinator collective (decode / verify replay it).
-        return par.tp_group.all_reduce(self.o_proj.quant_method.apply(w.o, core))
+        o = (
+            _kda_fp8_linear(core, *w.fp8.o)
+            if w.fp8 is not None
+            else self.o_proj.quant_method.apply(w.o, core)
+        )
+        return par.tp_group.all_reduce(o)
 
     def _kda_tp_in_proj(self, x):
         """The TP shard's in-projections: the wide [q,k,v,g] GEMM, and the
@@ -2677,12 +2720,20 @@ class KimiK3DeltaAttention(nn.Module):
         if alt is not None and get_is_capture_mode() and 0 < x.shape[0] <= self._bfa_bs_limit:
             cur = torch.cuda.current_stream()
             alt.wait_stream(cur)
-            qkvg = self.fused_qkvg_proj.quant_method.apply(w.qkvg, x)
+            qkvg = (
+                _kda_fp8_linear(x, *w.fp8.qkvg)
+                if w.fp8 is not None
+                else self.fused_qkvg_proj.quant_method.apply(w.qkvg, x)
+            )
             with torch.cuda.stream(alt):
                 beta, forget_gate = side()
             cur.wait_stream(alt)
         else:
-            qkvg = self.fused_qkvg_proj.quant_method.apply(w.qkvg, x)
+            qkvg = (
+                _kda_fp8_linear(x, *w.fp8.qkvg)
+                if w.fp8 is not None
+                else self.fused_qkvg_proj.quant_method.apply(w.qkvg, x)
+            )
             beta, forget_gate = side()
         qkv, g_proj_states = torch.split(qkvg, w.split, dim=-1)
         return qkv, g_proj_states, beta, forget_gate
