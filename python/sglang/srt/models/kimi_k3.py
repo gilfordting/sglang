@@ -2031,6 +2031,23 @@ def _kda_fp8_linear(x: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor) -> to
     return w8a8_block_fp8_matmul_deepgemm(x_q, w_q, x_s, w_s, [128, 128], torch.bfloat16)
 
 
+class _KdaFp8LinearMethod:
+    """quant_method for a BF16 KDA projection quantized at load to block FP8
+    (SGLANG_K3_KDA_FP8_PROJ on the upstream TP path). The layer keeps a
+    zero-byte expanded view as .weight so shape readers still work."""
+
+    def __init__(self, w_q: torch.Tensor, w_s: torch.Tensor):
+        self.w_q, self.w_s = w_q, w_s
+
+    def apply(self, layer, x, bias=None):
+        y = _kda_fp8_linear(x, self.w_q, self.w_s)
+        return y if bias is None else y + bias
+
+    def apply_into(self, layer, x, output, bias=None):
+        output.copy_(self.apply(layer, x, bias))
+        return output
+
+
 def _kda_local_tp() -> bool:
     """SGLANG_K3_KDA_LOCAL_TP: KDA under prefill CP runs TP on its own head shard
     over local rows and owns its collectives (see _forward_kda_tp)."""
@@ -2573,6 +2590,33 @@ class KimiK3DeltaAttention(nn.Module):
                 xx = torch.zeros(m, hidden, device=qkvg_q.device, dtype=torch.bfloat16)
                 core = _kda_fp8_linear(xx, qkvg_q, qkvg_s)[:, : o_q.shape[1]]
                 _kda_fp8_linear(core, o_q, o_s)
+
+    def build_kda_fp8_proj(self) -> None:
+        """SGLANG_K3_KDA_FP8_PROJ without SGLANG_K3_KDA_LOCAL_TP: block-FP8
+        [q,k,v,g] and o_proj on upstream's own TP-sharded KDA path; the BF16
+        weights are freed."""
+        if not envs.SGLANG_K3_KDA_FP8_PROJ.get() or self._kda_local:
+            return
+        if self.kda_cp_tp is not None or envs.SGLANG_K3_KDA_CP.get():
+            raise ValueError("SGLANG_K3_KDA_FP8_PROJ needs SGLANG_K3_KDA_LOCAL_TP under KDA CP")
+        if not self.use_full_rank_gate or self._qkvg_gate_float_shard:
+            raise ValueError("SGLANG_K3_KDA_FP8_PROJ covers the BF16 full-rank-gate K3 KDA layer")
+        from sglang.srt.layers.quantization.fp8_utils import per_block_cast_to_fp8
+
+        for lin in (self.fused_qkvg_proj, self.o_proj):
+            w = lin.weight
+            if w.dtype != torch.bfloat16:
+                raise ValueError("SGLANG_K3_KDA_FP8_PROJ needs BF16 KDA projections")
+            w_q, w_s = per_block_cast_to_fp8(w.data)
+            lin.quant_method = _KdaFp8LinearMethod(w_q, w_s)
+            w.data = w.data.new_empty((1, 1)).expand(w.shape)
+        # Compile DeepGEMM's kernels for decode-graph and prefill row counts
+        # now, not inside a graph capture.
+        qm, om = self.fused_qkvg_proj.quant_method, self.o_proj.quant_method
+        for m in (1, 2, 4, 8, 16, 24, 32, 48, 64, 128, 1024, 8192):
+            xx = torch.zeros(m, qm.w_q.shape[1], device=qm.w_q.device, dtype=torch.bfloat16)
+            core = qm.apply(None, xx)[:, : om.w_q.shape[1]]
+            om.apply(None, core)
 
     def _prepare_tp_fused_decode(self, heads: int) -> None:
         """The fused KDA decode kernel's static inputs for the TP shard (the
@@ -4826,6 +4870,7 @@ class KimiK3LinearForCausalLM(nn.Module):
                 layer.self_attn._prepare_fused_decode()
                 layer.self_attn.build_kda_cp_tp_shard(self.model.kda_dwdp)
                 layer.self_attn.build_kda_local_tp()
+                layer.self_attn.build_kda_fp8_proj()
             if (
                 isinstance(layer.self_attn, KimiK3MLAAttention)
                 and layer.self_attn.indexer is not None
