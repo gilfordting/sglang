@@ -2047,6 +2047,9 @@ class _KdaFp8LinearMethod:
         output.copy_(self.apply(layer, x, bias))
         return output
 
+    def process_weights_after_loading(self, layer) -> None:
+        """The loader's post-load hook; the weights are final at construction."""
+
 
 def _kda_local_tp() -> bool:
     """SGLANG_K3_KDA_LOCAL_TP: KDA under prefill CP runs TP on its own head shard
