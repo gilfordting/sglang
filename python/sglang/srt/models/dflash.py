@@ -993,13 +993,21 @@ class DFlashGroupedConv(nn.Module):
             self.taps,
         )
 
+    def _project(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # Every TP rank computes this replicated projection on its own and no
+        # collective follows it, so it must be bitwise reproducible: otherwise each
+        # rank's convolutions, and so its draft, drift apart. F.linear is. The tuned
+        # AITER GEMM for this shape on MI355X (M <= 64, [1024, 4096]) is a split-K
+        # kernel that adds K partitions with float atomics, which is not.
+        return F.linear(hidden_states, self.kernel_projection.weight)
+
     def prepare(self, hidden_states: torch.Tensor):
         if self._fused_applies(hidden_states):
             weight = self.kernel_projection.weight
             if rowmajor_gemm_applies(hidden_states, weight):
                 projection = rowmajor_gemm_partials(hidden_states, weight)
             else:
-                projection = self.kernel_projection(hidden_states)[0]
+                projection = self._project(hidden_states)
             return conv_prepare(
                 projection,
                 hidden_states,
@@ -1008,7 +1016,7 @@ class DFlashGroupedConv(nn.Module):
                 taps=self.taps,
                 num_groups=self.num_groups,
             )
-        coefficients = self.kernel_projection(hidden_states)[0].reshape(
+        coefficients = self._project(hidden_states).reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
         return (
