@@ -17,8 +17,20 @@ def _unescape_mount_path(value: str) -> str:
 
 
 def _memory_stat(directory: Path) -> dict[str, int]:
-    lines = (directory / "memory.stat").read_text().splitlines()
-    return {key: int(value) for key, value in map(str.split, lines)}
+    """Optional reclaim counters; unavailable or invalid data grants no credit.
+
+    Limit and usage files remain mandatory for a known cgroup bound. Some
+    container runtimes expose those files without memory.stat, so its absence
+    must not discard the bound or fall back to the host's available RAM.
+    """
+    try:
+        lines = (directory / "memory.stat").read_text().splitlines()
+        counters = {key: int(value) for key, value in map(str.split, lines)}
+        if any(value < 0 for value in counters.values()):
+            return {}
+        return counters
+    except (OSError, ValueError):
+        return {}
 
 
 def _protected_children_bytes(directory: Path) -> int | None:
@@ -124,7 +136,11 @@ def _cgroup_headroom(
                     usage = int((directory / usage_name).read_text())
                     if page_cache_keys:
                         stat = _memory_stat(directory)
-                        page_cache = sum(stat[key] for key in page_cache_keys)
+                        page_cache = (
+                            sum(stat[key] for key in page_cache_keys)
+                            if all(key in stat for key in page_cache_keys)
+                            else 0
+                        )
                         # Protection is relative to the reclaim target: its own
                         # min does not prevent reclaim, but its children's min
                         # can. Unknown protection only disables cache credit.

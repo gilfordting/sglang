@@ -1,5 +1,6 @@
 import os
 import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -703,6 +704,49 @@ class TestMultimodalProcessorConcurrency(unittest.IsolatedAsyncioTestCase):
 
         worker_processor = await executor.run(lambda *, processor: processor)
         self.assertIsNot(worker_processor, hf_processor)
+
+
+class TestMultimodalProcessorExecutorClones(CustomTestCase):
+    def test_clones_taken_on_caller_thread_before_any_worker_runs(self):
+        import asyncio
+        import copy
+
+        from sglang.srt.multimodal.processors import executor as executor_module
+
+        shared = {"cache": {}}
+        clone_threads = []
+        real_deepcopy = copy.deepcopy
+
+        def recording_deepcopy(obj, *args, **kwargs):
+            clone_threads.append(threading.current_thread().name)
+            return real_deepcopy(obj, *args, **kwargs)
+
+        def function(processor):
+            # Token-count helpers read and update the shared processor.
+            shared["cache"][threading.current_thread().name] = True
+            time.sleep(0.01)
+            return id(processor)
+
+        async def main(executor):
+            return await asyncio.gather(*(executor.run(function) for _ in range(32)))
+
+        with patch.object(executor_module.copy, "deepcopy", recording_deepcopy):
+            executor = executor_module.MultimodalProcessorExecutor(
+                lambda: shared, max_workers=4
+            )
+            try:
+                clone_ids = asyncio.run(main(executor))
+            finally:
+                executor.shutdown()
+
+        # The startup probe plus one clone per worker, all on this thread.
+        self.assertEqual(len(clone_threads), 5)
+        self.assertEqual(set(clone_threads), {threading.current_thread().name})
+        # Workers never share a clone, and none is the shared processor.
+        self.assertLessEqual(len(set(clone_ids)), 4)
+        self.assertNotIn(id(shared), clone_ids)
+
+
 
 
 class TestProcessMmDataKwargs(CustomTestCase):

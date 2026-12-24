@@ -59,6 +59,171 @@
       "buckets": null
     },
     {
+      "name": "sglang:mm_items_total",
+      "kind": "counter",
+      "documentation": "Multimodal items loaded, by modality (image, video, audio) and source (url, data_uri, base64, file, bytes, object).",
+      "labelnames": [
+        "model_name",
+        "engine_type",
+        "modality",
+        "source"
+      ],
+      "buckets": null
+    },
+    {
+      "name": "sglang:mm_item_bytes",
+      "kind": "histogram",
+      "documentation": "Encoded size of each multimodal item: downloaded bytes for URLs, decoded size of base64 and data URIs.",
+      "labelnames": [
+        "model_name",
+        "engine_type",
+        "modality",
+        "source"
+      ],
+      "buckets": [
+        1000.0,
+        10000.0,
+        50000.0,
+        100000.0,
+        250000.0,
+        500000.0,
+        1000000.0,
+        2500000.0,
+        5000000.0,
+        10000000.0,
+        25000000.0,
+        50000000.0,
+        100000000.0
+      ]
+    },
+    {
+      "name": "sglang:mm_item_load_seconds",
+      "kind": "histogram",
+      "documentation": "Time to load one multimodal item: fetch plus image decode, or fetch plus container open for video (frames: sglang:mm_video_decode_seconds).",
+      "labelnames": [
+        "model_name",
+        "engine_type",
+        "modality",
+        "source"
+      ],
+      "buckets": [
+        0.001,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.5,
+        5.0,
+        10.0,
+        30.0
+      ]
+    },
+    {
+      "name": "sglang:mm_fetch_seconds",
+      "kind": "histogram",
+      "documentation": "Time to download one media URL.",
+      "labelnames": [
+        "model_name",
+        "engine_type"
+      ],
+      "buckets": [
+        0.001,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.5,
+        5.0,
+        10.0,
+        30.0
+      ]
+    },
+    {
+      "name": "sglang:mm_fetch_bytes_total",
+      "kind": "counter",
+      "documentation": "Bytes downloaded from media URLs.",
+      "labelnames": [
+        "model_name",
+        "engine_type"
+      ],
+      "buckets": null
+    },
+    {
+      "name": "sglang:mm_video_frames",
+      "kind": "histogram",
+      "documentation": "Frames sampled and decoded per video.",
+      "labelnames": [
+        "model_name",
+        "engine_type"
+      ],
+      "buckets": [
+        1.0,
+        2.0,
+        4.0,
+        8.0,
+        16.0,
+        32.0,
+        64.0,
+        128.0,
+        256.0,
+        512.0,
+        1024.0
+      ]
+    },
+    {
+      "name": "sglang:mm_video_duration_seconds",
+      "kind": "histogram",
+      "documentation": "Duration of each video.",
+      "labelnames": [
+        "model_name",
+        "engine_type"
+      ],
+      "buckets": [
+        1.0,
+        5.0,
+        10.0,
+        30.0,
+        60.0,
+        120.0,
+        300.0,
+        600.0,
+        1800.0,
+        3600.0
+      ]
+    },
+    {
+      "name": "sglang:mm_video_decode_seconds",
+      "kind": "histogram",
+      "documentation": "Time to decode and resize one video's sampled frames.",
+      "labelnames": [
+        "model_name",
+        "engine_type"
+      ],
+      "buckets": [
+        0.001,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.5,
+        5.0,
+        10.0,
+        30.0
+      ]
+    },
+    {
       "name": "sglang:prompt_tokens_histogram",
       "kind": "histogram",
       "documentation": "Histogram of prompt token length.",
@@ -259,6 +424,75 @@
       "buckets": null
     },
     {
+      "name": "sglang:request_interarrival_seconds",
+      "kind": "histogram",
+      "documentation": "Time between consecutive request arrivals at this server.",
+      "labelnames": [
+        "model_name",
+        "engine_type"
+      ],
+      "buckets": [
+        0.001,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.0,
+        5.0,
+        10.0,
+        30.0,
+        60.0
+      ]
+    },
+    {
+      "name": "sglang:request_interarrival_squared_seconds_total",
+      "kind": "counter",
+      "documentation": "Sum of squared inter-arrival times (for the exact CV^2).",
+      "labelnames": [
+        "model_name",
+        "engine_type"
+      ],
+      "buckets": null
+    },
+    {
+      "name": "sglang:request_arrivals_per_second",
+      "kind": "histogram",
+      "documentation": "Arrivals in each one-second window, empty windows included.",
+      "labelnames": [
+        "model_name",
+        "engine_type"
+      ],
+      "buckets": [
+        0.0,
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+        6.0,
+        8.0,
+        12.0,
+        16.0,
+        24.0,
+        32.0,
+        64.0,
+        128.0
+      ]
+    },
+    {
+      "name": "sglang:request_arrivals_per_second_squared_total",
+      "kind": "counter",
+      "documentation": "Sum of squared per-second arrival counts (for the index of dispersion).",
+      "labelnames": [
+        "model_name",
+        "engine_type"
+      ],
+      "buckets": null
+    },
+    {
       "name": "sglang:time_to_first_token_seconds",
       "kind": "histogram",
       "documentation": "Histogram of time to first token in seconds.",
@@ -389,6 +623,211 @@
         1200.0,
         1800.0,
         2400.0
+      ]
+    },
+    {
+      "name": "sglang:decode_throughput",
+      "kind": "histogram",
+      "documentation": "Histogram of per-request decode throughput in tokens per second.",
+      "labelnames": [
+        "model_name",
+        "engine_type",
+        "is_streaming"
+      ],
+      "buckets": [
+        1.0,
+        2.0,
+        5.0,
+        10.0,
+        15.0,
+        20.0,
+        25.0,
+        30.0,
+        40.0,
+        50.0,
+        60.0,
+        80.0,
+        100.0,
+        125.0,
+        150.0,
+        200.0,
+        250.0,
+        300.0,
+        400.0,
+        500.0,
+        750.0,
+        1000.0,
+        1500.0,
+        2000.0,
+        3000.0,
+        5000.0
+      ]
+    },
+    {
+      "name": "sglang:request_ttft_phase_seconds",
+      "kind": "histogram",
+      "documentation": "Per-request time to first token, split by phase.",
+      "labelnames": [
+        "model_name",
+        "engine_type",
+        "phase"
+      ],
+      "buckets": [
+        0.0005,
+        0.001,
+        0.0025,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.5,
+        5.0,
+        10.0,
+        30.0,
+        60.0,
+        120.0
+      ]
+    },
+    {
+      "name": "sglang:request_decode_phase_seconds",
+      "kind": "histogram",
+      "documentation": "Per-request decode phase (first output to finish), split into own decode iterations, prefill interruptions, retraction and other.",
+      "labelnames": [
+        "model_name",
+        "engine_type",
+        "phase"
+      ],
+      "buckets": [
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.5,
+        5.0,
+        10.0,
+        20.0,
+        40.0,
+        80.0,
+        160.0,
+        320.0,
+        640.0
+      ]
+    },
+    {
+      "name": "sglang:request_decode_iterations_total",
+      "kind": "counter",
+      "documentation": "Decode passes over finished requests (per request: / request count).",
+      "labelnames": [
+        "model_name",
+        "engine_type"
+      ],
+      "buckets": null
+    },
+    {
+      "name": "sglang:request_retractions_total",
+      "kind": "counter",
+      "documentation": "Retractions over finished requests.",
+      "labelnames": [
+        "model_name",
+        "engine_type"
+      ],
+      "buckets": null
+    },
+    {
+      "name": "sglang:request_breakdown_requests_total",
+      "kind": "counter",
+      "documentation": "Requests by breakdown total (e2e, ttft, queue, decode) and the band that total fell in.",
+      "labelnames": [
+        "model_name",
+        "engine_type",
+        "total",
+        "band"
+      ],
+      "buckets": null
+    },
+    {
+      "name": "sglang:request_breakdown_seconds_total",
+      "kind": "counter",
+      "documentation": "Seconds per part (part=total is the total itself) of requests in each breakdown band (per request: / request_breakdown_requests_total).",
+      "labelnames": [
+        "model_name",
+        "engine_type",
+        "total",
+        "band",
+        "part"
+      ],
+      "buckets": null
+    },
+    {
+      "name": "sglang:request_breakdown_counts_total",
+      "kind": "counter",
+      "documentation": "Prompt, cached and output tokens and decode passes of requests in each breakdown band.",
+      "labelnames": [
+        "model_name",
+        "engine_type",
+        "total",
+        "band",
+        "kind"
+      ],
+      "buckets": null
+    },
+    {
+      "name": "sglang:event_loop_lag_seconds",
+      "kind": "histogram",
+      "documentation": "Histogram of tokenizer-process asyncio event loop scheduling lag in seconds.",
+      "labelnames": [
+        "model_name",
+        "engine_type"
+      ],
+      "buckets": [
+        0.0005,
+        0.001,
+        0.0025,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.5,
+        5.0,
+        10.0
+      ]
+    },
+    {
+      "name": "sglang:request_write_delay_seconds",
+      "kind": "histogram",
+      "documentation": "From the engine's first-token (streaming) or finish stamp, where TTFT and E2E end, to the response body write carrying it: time not in those totals.",
+      "labelnames": [
+        "model_name",
+        "engine_type",
+        "stage"
+      ],
+      "buckets": [
+        0.0005,
+        0.001,
+        0.0025,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.5,
+        5.0,
+        10.0
       ]
     }
   ]

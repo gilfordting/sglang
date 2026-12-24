@@ -391,6 +391,8 @@ class GenerateReqInput:
     # Propagates trace context via Engine.generate/async_generate
     external_trace_header: Optional[Dict[str, Any]] = None
     received_time: Optional[float] = None
+    # perf_counter stamps and durations from the HTTP layer, for TTFT phase metrics
+    phase_times: Optional[Dict[str, float]] = None
 
     # For EPD-disaggregated inference
     need_wait_for_mm_inputs: Optional[bool] = None
@@ -1182,6 +1184,7 @@ class GenerateReqInput:
             return_prompt_token_ids=self.return_prompt_token_ids,
             external_trace_header=self.external_trace_header,
             received_time=self.received_time,
+            phase_times=self.phase_times,
             multi_item_delimiter_indices=(
                 self.multi_item_delimiter_indices[i]
                 if self.multi_item_delimiter_indices is not None
@@ -1989,6 +1992,9 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
 
     # See BatchTokenIDOutput.request_stats.
     request_stats: Optional[List[Optional[RequestOutputStats]]] = None
+
+    # Seconds the detokenizer spent on this batch; set only when tracing.
+    detokenize_duration: Optional[float] = None
 
     # Verify count: number of verification forward passes
     spec_verify_ct: Optional[List[int]] = None

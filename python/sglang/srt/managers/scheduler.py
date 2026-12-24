@@ -38,6 +38,10 @@ from typing import (
     Union,
 )
 
+from sglang.srt.observability.log_redaction import (
+    format_exception_traceback,
+    redact_exception_logs,
+)
 from sglang.srt.runtime_context import (
     SpawnRanks,
     attention_backends,
@@ -80,7 +84,6 @@ try:
     )
 except ImportError:
     initialize_mamba_selective_state_update_backend = None
-import traceback
 
 from sglang.srt.beam_search.coordinator import BeamCoordinator
 from sglang.srt.configs.model_config import (
@@ -372,12 +375,15 @@ from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
 )
 from sglang.srt.multimodal.transport.receive_budget import ReceiveFeatureBudget
+from sglang.srt.observability import compile_time
+from sglang.srt.observability.engine_signals import EngineSignalRecorder
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
 from sglang.srt.observability.req_time_stats import (
     flush_trace_batch,
     set_schedule_time_batch,
     set_time_batch,
 )
+from sglang.srt.observability.request_phases import SchedulerPhaseAccountant
 from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_GET_NEXT_BATCH,
     SCHEDULER_STAGE_IDLE,
@@ -387,7 +393,11 @@ from sglang.srt.observability.scheduler_stage_metrics import (
     scheduler_stage_method,
 )
 from sglang.srt.observability.startup_time import build_scheduler_startup_time
-from sglang.srt.observability.trace import process_tracing_init, trace_set_thread_info
+from sglang.srt.observability.trace import (
+    process_tracing_init,
+    should_trace_rank,
+    trace_set_thread_info,
+)
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.platforms import current_platform
 from sglang.srt.plugins import load_plugins
@@ -523,7 +533,11 @@ class Scheduler(
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
     _last_stall_publish_ts: float = float("-inf")
+    # Batch-shape metrics (engine_signals.py); set when metrics are on.
+    engine_signals: Optional[EngineSignalRecorder] = None
     kv_checksum_computer: Optional[KvChecksumComputer] = None
+    # Per-request phase accounting (request_phases.py); set when metrics are on.
+    phase_accountant: Optional[SchedulerPhaseAccountant] = None
     # Unlimited-OCR collaborators; None for every other model.
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
@@ -603,12 +617,14 @@ class Scheduler(
         # Init ZBAL, switch allocator should before any torch alloc action
         self.init_zbal_on_npu()
 
+        tic = time.perf_counter()
         bootstrap.init_parallel_runtime(
             server_args=server_args,
             device=get_device().device,
             dist_port=self.nccl_port,
         )
         bootstrap.init_layer_runtime(model_config=self.model_config)
+        self.startup_phase_times["distributed_init"] = time.perf_counter() - tic
 
         # Init metrics stats
         self.init_metrics_collector()
@@ -631,13 +647,16 @@ class Scheduler(
         maybe_revert_pr_fix()
 
         # Launch a model worker and draft model worker if using speculative decoding
+        tic = time.perf_counter()
         self.init_model_worker()
+        self.startup_phase_times["model_worker"] = time.perf_counter() - tic
 
         if (t := envs.SGLANG_TEST_STUCK_SCHEDULER_INIT.get()) > 0:
             time.sleep(t)
 
         # Init cache and memory pool
         self.init_kv_event_lora_names()
+        tic = time.perf_counter()
         result = kv_cache_builder.build_kv_cache(
             server_args=self.server_args,
             model_config=self.model_config,
@@ -667,6 +686,7 @@ class Scheduler(
                 else None
             ),
         )
+        self.startup_phase_times["kv_cache_build"] = time.perf_counter() - tic
         self.is_hybrid_swa = result.is_hybrid_swa
         self.is_hybrid_ssm = result.is_hybrid_ssm
         self.sliding_window_size = result.sliding_window_size
@@ -817,6 +837,14 @@ class Scheduler(
 
     def init_startup_timing_begin(self) -> None:
         self.scheduler_startup_begin = time.perf_counter()
+        # Durations of the init steps that the fixed phases do not cover.
+        # distributed_init: process groups and layer runtime.
+        # model_worker: init_model_worker as a whole; it contains load_weight,
+        # kv_cache_allocation and cuda_graph, and the rest is model setup.
+        # kv_cache_build: the radix tree and HiCache host pool.
+        self.startup_phase_times: dict[str, float] = {}
+        # Kernel builds (aiter, Triton, TileLang, SGLang JIT, FlashInfer, CuTe DSL, DeepGEMM, torch.compile) are timed apart from the phases they happen in.
+        compile_time.install()
 
     def init_startup_timing_summary(self) -> None:
         self.startup_time = build_scheduler_startup_time(
@@ -832,6 +860,14 @@ class Scheduler(
                 if self.draft_worker is None
                 else self.draft_worker.graph_time_usage
             ),
+            extra_phases={
+                **self.startup_phase_times,
+                "kernel_compile": compile_time.total(),
+                **{
+                    f"kernel_compile_{kind}": t
+                    for kind, t in compile_time.totals().items()
+                },
+            },
         )
         if self.rust_server is not None:
             self.rust_server.set_startup_time(self.startup_time)
@@ -886,7 +922,19 @@ class Scheduler(
             enable_lora=self.enable_lora,
             enable_hierarchical_cache=self.enable_hierarchical_cache,
         )
+        collector = self.metrics_collector_context.collector
+        self.phase_accountant = (
+            SchedulerPhaseAccountant(collector)
+            if self.metrics_collector_context.enable_metrics and collector is not None
+            else None
+        )
         self.metrics_collector = self.metrics_collector_context.collector
+        self.engine_signals = (
+            EngineSignalRecorder(self.metrics_collector)
+            if self.metrics_collector_context.enable_metrics
+            and self.metrics_collector is not None
+            else None
+        )
 
     def init_ipc_channels(self, port_args: PortArgs):
         is_rank_zero = is_scheduler_io_rank()
@@ -1103,7 +1151,11 @@ class Scheduler(
         else:
             from sglang.srt.managers.tp_worker import TpModelWorker
 
-            self.tp_worker = TpModelWorker(**worker_kwargs)
+            self.tp_worker = TpModelWorker(
+                **worker_kwargs,
+                processor=getattr(self, "processor", None),
+                tokenizer=getattr(self, "tokenizer", None),
+            )
 
     def maybe_init_draft_worker(self):
         if self.spec_algorithm.is_none():
@@ -1216,7 +1268,12 @@ class Scheduler(
             self.tp_worker.model_runner.token_to_kv_pool_allocator.prewarm_compaction()
 
         self.init_all_attention_backends()
+        compiled = compile_time.total()
         self.init_all_cuda_graphs()
+        # Kernels built while capturing CUDA graphs, so the capture can be reported without them.
+        self.startup_phase_times["kernel_compile_in_cuda_graph"] = (
+            compile_time.total() - compiled
+        )
 
         model_runner = self.tp_worker.model_runner
         if model_runner.token_to_kv_pool.post_capture_active:
@@ -3424,6 +3481,7 @@ class Scheduler(
                     else None
                 ),
                 routing_key=recv_req.routing_key,
+                kv_event_tag=recv_req.rid,
                 extra_key=recv_req.extra_key,
                 cache_salt=recv_req.cache_salt,
                 http_worker_ipc=recv_req.http_worker_ipc,
@@ -3970,7 +4028,12 @@ class Scheduler(
                 "message": message,
             },
         )
-        req.time_stats.trace_ctx.abort(abort_info={"reason": message})
+        req.time_stats.trace_ctx.abort(
+            abort_info={
+                "reason": message,
+                "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
+            }
+        )
 
     def _abort_uocr_doc_windows(
         self,
@@ -4236,7 +4299,12 @@ class Scheduler(
 
         reason = req.discard_output_reason or FINISH_ABORT("Aborted")
         prepare_abort(req, reason.message, reason.status_code)
-        req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
+        req.time_stats.trace_ctx.abort(
+            abort_info={
+                "reason": reason.message,
+                "status_code": getattr(reason, "status_code", None),
+            }
+        )
         req.clear_requested_finish()
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             self.release_prefill_sender(req, abort_sender=True)
@@ -4560,6 +4628,52 @@ class Scheduler(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
             ).release_state_slot(req)
 
+    def _batch_full_latch_state(
+        self, running_batch: ScheduleBatch
+    ) -> Optional[Tuple[int, int, int, Tuple[str, ...]]]:
+        observer = getattr(self, "pool_stats_observer", None)
+        if observer is None:
+            return None
+        pool_stats = observer.get_pool_stats()
+        full_avail = pool_stats.full_available_size + pool_stats.full_evictable_size
+        mamba_avail = (pool_stats.mamba_available_size or 0) + (
+            pool_stats.mamba_evictable_size or 0
+        )
+        allocatable_reqs = self.get_num_allocatable_reqs(
+            len(running_batch.reqs), running_batch=running_batch
+        )
+        running_rids = tuple(req.rid for req in running_batch.reqs)
+        return (full_avail, mamba_avail, allocatable_reqs, running_rids)
+
+    def _latch_batch_full(self, running_batch: ScheduleBatch) -> None:
+        running_batch.batch_is_full = True
+        running_batch.batch_is_full_latch_state = self._batch_full_latch_state(
+            running_batch
+        )
+
+    def _should_clear_batch_full_latch(self, running_batch: ScheduleBatch) -> bool:
+        """Whether a latched batch_is_full may admit again: the batch emptied, a
+        request left or joined, or free KV, mamba or request slots grew since
+        the latch. Otherwise the pass keeps skipping the waiting-queue scan."""
+        if running_batch.is_empty():
+            # An empty batch has no request left to leave, and only a leaving
+            # request clears the flag elsewhere, so admission would stay shut.
+            return True
+        latched = running_batch.batch_is_full_latch_state
+        if latched is None:
+            return False
+        current = self._batch_full_latch_state(running_batch)
+        if current is None:
+            return False
+        cur_full, cur_mamba, cur_slots, cur_rids = current
+        latched_full, latched_mamba, latched_slots, latched_rids = latched
+        return (
+            cur_rids != latched_rids
+            or cur_full > latched_full
+            or cur_mamba > latched_mamba
+            or cur_slots > latched_slots
+        )
+
     def _get_new_batch_prefill_raw(
         self,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
@@ -4574,10 +4688,13 @@ class Scheduler(
         if self.enable_priority_preemption or self.is_hybrid_swa:
             # Reset batch_is_full to try preemption with a prefill adder.
             running_batch.batch_is_full = False
-        if running_batch.is_empty():
-            # An empty batch has no request left to leave, and only a leaving
-            # request clears the flag elsewhere, so admission would stay shut.
+        elif running_batch.batch_is_full and self._should_clear_batch_full_latch(
+            running_batch
+        ):
             running_batch.batch_is_full = False
+
+        if not running_batch.batch_is_full:
+            running_batch.batch_is_full_latch_state = None
 
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
@@ -4617,7 +4734,7 @@ class Scheduler(
             and self.chunked_req is None
             and not self.enable_priority_preemption
         ):
-            running_batch.batch_is_full = True
+            self._latch_batch_full(running_batch)
             return None, running_batch
 
         # After the early returns, so a full-batch pass does not scan the queue.
@@ -4773,7 +4890,7 @@ class Scheduler(
                 num_held_rows=num_held_rows,
                 admitted_reqs=adder.can_run_list,
             ):
-                running_batch.batch_is_full = True
+                self._latch_batch_full(running_batch)
 
             if running_batch.batch_is_full:
                 if not self.enable_priority_preemption or not adder.preempt_to_schedule(
@@ -4844,9 +4961,11 @@ class Scheduler(
 
             if res != AddReqResult.CONTINUE:
                 if res == AddReqResult.NO_TOKEN:
-                    running_batch.batch_is_full = adder.batch_is_full_after_rejection(
-                        req
-                    )
+                    if adder.batch_is_full_after_rejection(req):
+                        self._latch_batch_full(running_batch)
+                    else:
+                        running_batch.batch_is_full = False
+                        running_batch.batch_is_full_latch_state = None
                 # revert matched mamba idx to avoid memory leak, if req is not added.
                 # Only free if the slot was freshly allocated in this batch (not
                 # pre-existing from a session). Session-held slots have their own
@@ -5843,7 +5962,13 @@ class Scheduler(
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
+        # Before outputs stream, so a finishing request carries its last pass.
+        if self.phase_accountant is not None:
+            self.phase_accountant.on_batch_result(batch, self.running_batch.reqs)
+
         self.deferred_responses.stream_released()
+        if self.engine_signals is not None:
+            self.engine_signals.on_batch_result(batch, self.running_batch.reqs)
         # Flush async trace ops here: in overlap mode this CPU work runs while
         # the next batch's GPU forward is in flight, giving free overlap.
         flush_trace_batch(batch.reqs)
@@ -6069,6 +6194,8 @@ class Scheduler(
             self.request_receiver.wait_for_progress()
             return
         self.metrics_reporter.record_scheduler_idle()
+        if self.phase_accountant is not None:
+            self.phase_accountant.on_fully_idle()
 
         if self.enable_unified_memory:
             self.token_to_kv_pool_allocator.flush_opportunistic()
@@ -7124,6 +7251,14 @@ def run_scheduler_process(
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
 ):
+    # Ignore the orchestrator's group-delivered stop bundle (SIGTERM+SIGINT):
+    # shutdown is coordinated by the tokenizer manager, which drains in-flight
+    # requests and then stops workers explicitly. SIGKILL/SIGQUIT still work.
+    # Use a no-op handler, not SIG_IGN: SIG_IGN is inherited across exec, so
+    # helpers this process spawns (DeepGEMM's MLOPart MPS daemon) would ignore
+    # the SIGTERM their parent uses to stop them, and startup would hang.
+    signal.signal(signal.SIGINT, lambda *_: None)
+    signal.signal(signal.SIGTERM, lambda *_: None)
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()
     dp_rank = resolve_spawn_dp_rank(dp_rank)
@@ -7148,7 +7283,7 @@ def run_scheduler_process(
     parent_process = psutil.Process().parent()
 
     # Set up tracing
-    if get_observability().enable_trace:
+    if get_observability().enable_trace and should_trace_rank():
         process_tracing_init(
             get_observability().otlp_traces_endpoint,
             get_observability().otlp_service_name,
@@ -7170,11 +7305,16 @@ def run_scheduler_process(
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())
 
+        # From here on exceptions come from request handling, and their messages
+        # can quote the request: a rejected token carries the schema and the
+        # output so far. Startup errors above keep their messages.
+        redact_exception_logs()
+
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()
 
     except Exception:
-        logger.error(f"Scheduler hit an exception: {traceback.format_exc()}")
+        logger.error(f"Scheduler hit an exception: {format_exception_traceback()}")
         hit_exception = True
         if scheduler is not None:
             scheduler.dump_requests_before_crash()

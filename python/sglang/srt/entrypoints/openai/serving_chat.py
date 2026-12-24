@@ -19,6 +19,9 @@ from typing import (
     Optional,
 )
 
+from sglang.srt.observability.log_redaction import redact_exception
+from sglang.srt.observability.req_time_stats import monotonic_time
+from sglang.srt.observability.request_phases import add_thread_phase
 from sglang.srt.runtime_context import get_model, get_serving
 
 
@@ -52,6 +55,7 @@ from sglang.srt.entrypoints.openai import (
     chat_encoding_adapters,
     encoding_dsv32,
 )
+from sglang.srt.entrypoints.openai.client_error_log import log_client_error
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
     encode_prompt_segments,
     parallel_prompt_encode,
@@ -372,6 +376,27 @@ def _extract_video_question(request: ChatCompletionRequest) -> str | None:
     return None
 
 
+def first_valid_tool_calls(
+    calls: list[ToolCallItem], kept: int | None, names: set[str]
+) -> tuple[list[ToolCallItem], int | None]:
+    """Keep only the calls of the first call that names a declared tool.
+
+    ``kept`` is the tool_index chosen so far (None until one is seen), so a
+    stream can carry the choice across chunks.
+    """
+    if kept is None:
+        kept = next(
+            (
+                call.tool_index
+                for call in calls
+                if call.name
+                and (call.name in names or envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get())
+            ),
+            None,
+        )
+    return [call for call in calls if call.tool_index == kept], kept
+
+
 def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None:
     """Build request-scoped video processor config without model-specific fields."""
     config = dict(request.video_config or {})
@@ -381,6 +406,27 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
         # a model-specific public processor option.
         config["_question"] = question
     return config or None
+
+
+def untrusted_chat_template_error(chat_template_kwargs: dict | None) -> str | None:
+    """Error for a client-supplied ``chat_template`` the server does not accept."""
+    if (
+        chat_template_kwargs
+        and "chat_template" in chat_template_kwargs
+        and not get_serving().trust_request_chat_template
+    ):
+        return (
+            "Request-supplied chat_template is not allowed. Start the server "
+            "with --trust-request-chat-template to permit it."
+        )
+    return None
+
+
+# Tool `parameters` schemas that passed validation, keyed by their JSON text:
+# the value is the schema as validation rewrote it, or _SCHEMA_UNCHANGED when
+# it was left as sent. See SGLANG_TOOL_SCHEMA_CACHE_SIZE.
+_SCHEMA_UNCHANGED = object()
+_TOOL_SCHEMA_CACHE: OrderedDict[bytes, Any] = OrderedDict()
 
 
 class OpenAIServingChat(OpenAIServingBase):
@@ -1090,9 +1136,26 @@ class OpenAIServingChat(OpenAIServingBase):
                 return "Tool names must be unique across request and message tools."
 
         # Validate tool definitions
+        schema_cache_size = max(0, envs.SGLANG_TOOL_SCHEMA_CACHE_SIZE.get() or 0)
         for i, tool in enumerate(effective_tools):
             if tool.function.parameters is None:
                 continue
+            cache_key = None
+            if schema_cache_size:
+                try:
+                    cache_key = orjson.dumps(tool.function.parameters)
+                except TypeError:
+                    cache_key = None
+                cached = (
+                    _TOOL_SCHEMA_CACHE.get(cache_key) if cache_key is not None else None
+                )
+                if cached is not None:
+                    _TOOL_SCHEMA_CACHE.move_to_end(cache_key)
+                    if cached is not _SCHEMA_UNCHANGED:
+                        # The in-place rewrite validation would have done; the
+                        # template renders this object.
+                        tool.function.parameters = copy.deepcopy(cached)
+                    continue
             try:
                 # Rewrite DB/ORM-style aliases (e.g. "varchar", "enum", "int")
                 # to standard JSON Schema types before validation. RecursionError
@@ -1102,6 +1165,17 @@ class OpenAIServingChat(OpenAIServingBase):
                 Draft202012Validator.check_schema(
                     without_schema_identifiers(tool.function.parameters)
                 )
+                if cache_key is not None:
+                    # Only schemas that validated are remembered; a failing one
+                    # takes the full path (and its error message) every time.
+                    unchanged = orjson.dumps(tool.function.parameters) == cache_key
+                    _TOOL_SCHEMA_CACHE[cache_key] = (
+                        _SCHEMA_UNCHANGED
+                        if unchanged
+                        else copy.deepcopy(tool.function.parameters)
+                    )
+                    while len(_TOOL_SCHEMA_CACHE) > schema_cache_size:
+                        _TOOL_SCHEMA_CACHE.popitem(last=False)
             except SchemaError as e:
                 return f"Tool {i} function has invalid 'parameters' schema: {str(e)}"
             except RecursionError:
@@ -1740,6 +1814,10 @@ class OpenAIServingChat(OpenAIServingBase):
         output_constrained: bool = False,
     ) -> MessageProcessingResult:
         """Process chat messages and apply chat template"""
+        # Only what the client sent, before server defaults are merged in.
+        error = untrusted_chat_template_error(request.chat_template_kwargs)
+        if error is not None:
+            raise ValueError(error)
         if self.is_minimax_m3:
             # Settle the request's own thinking and effort first; server defaults
             # only fill what it left unset.
@@ -2084,6 +2162,8 @@ class OpenAIServingChat(OpenAIServingBase):
             for msg_dict in copy.deepcopy(messages):
                 if msg_dict.get("content") is None:
                     msg_dict["content"] = ""
+                if msg_dict.get("role") == "developer":
+                    msg_dict["role"] = "system"
 
                 # Process content based on detected template format
                 processed_msg = process_content_for_template_format(
@@ -2245,8 +2325,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 prompt_ids, decoded_prompt = cached
                 return list(prompt_ids), decoded_prompt
 
+        template_start = monotonic_time()
         if self._prompt_text_round_trip_is_lossy:
             # Re-encoding rendered text would drop the template's control tokens.
+            # Rendering and encoding are one call here; count it all as template.
             prompt_ids = self.tokenizer_manager.tokenizer.apply_chat_template(
                 messages,
                 tokenize=True,
@@ -2255,6 +2337,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 return_dict=False,
                 **template_kwargs,
             )
+            add_thread_phase("chat_template", monotonic_time() - template_start)
         else:
             segments = None
             if self.template_manager.python_chat_template is not None:
@@ -2267,6 +2350,8 @@ class OpenAIServingChat(OpenAIServingBase):
                     template_kwargs=template_kwargs,
                 )
             if segments is not None:
+                encode_start = monotonic_time()
+                add_thread_phase("chat_template", encode_start - template_start)
                 prompt_ids = encode_prompt_segments(
                     self.tokenizer_manager.tokenizer, segments, encode_kwargs
                 )
@@ -2279,9 +2364,12 @@ class OpenAIServingChat(OpenAIServingBase):
                     return_dict=False,
                     **template_kwargs,
                 )
+                encode_start = monotonic_time()
+                add_thread_phase("chat_template", encode_start - template_start)
                 prompt_ids = parallel_prompt_encode(
                     self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
                 )
+            add_thread_phase("tokenize", monotonic_time() - encode_start)
         decoded_prompt = (
             self.tokenizer_manager.tokenizer.decode(prompt_ids)
             if cache_key is not None
@@ -2378,26 +2466,26 @@ class OpenAIServingChat(OpenAIServingBase):
             adapted_request, request, raw_request, wire=wire_response
         )
 
-        # Kick-start the generator to trigger validation before HTTP 200 is sent.
-        # If validation fails (e.g., context length exceeded), we can still return
-        # a proper HTTP 400 error response instead of streaming it as SSE payload.
+        # Prime the stream: an immediate validation error (e.g. context length
+        # exceeded) still returns HTTP 400, while a slow first token commits
+        # the response after one keep-alive interval and emits SSE comments
+        # during every silence, so upstream proxies do not time out the
+        # connection while the request queues or prefills.
+        from sglang.srt.entrypoints.sse_keepalive import (
+            prime_sse_stream,
+            stream_sse_with_keepalives,
+        )
+
         try:
-            first_chunk = await generator.__anext__()
+            primed = await prime_sse_stream(generator)
         except ValueError as e:
             return self.create_error_response(str(e))
 
-        async def prepend_first_chunk():
-            try:
-                yield first_chunk
-                async for chunk in generator:
-                    yield chunk
-            finally:
-                await generator.aclose()
-
         return _ClosingStreamingResponse(
-            prepend_first_chunk(),
+            stream_sse_with_keepalives(generator, primed=primed),
             media_type="text/event-stream",
-            # The first chunk is out, so the wire has seen the first engine event.
+            # When the first chunk is out, the wire has seen the first engine
+            # event; a keep-alive-committed response goes out before it.
             headers=wire_response.headers() or None,
             background=self.tokenizer_manager.create_abort_task(adapted_request),
         )
@@ -2991,7 +3079,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     reasoning_text, text = parser.parse_non_stream(text)
                     answer_started = self._answer_started(parser)
                 except Exception as e:
-                    logger.error(f"Reasoning parsing error: {e}")
+                    logger.error(f"Reasoning parsing error: {redact_exception(e)}")
                     return self.create_error_response(
                         "Failed to parse reasoning content",
                         err_type="InternalServerError",
@@ -3018,6 +3106,8 @@ class OpenAIServingChat(OpenAIServingBase):
                         request._response_parser_grammar_start,
                     ),
                 )
+                if tool_calls and request.parallel_tool_calls is False:
+                    tool_calls = tool_calls[:1]
 
             # Extract prompt_token_ids if requested
             choice_prompt_token_ids = (
@@ -3200,7 +3290,9 @@ class OpenAIServingChat(OpenAIServingBase):
         body = self.chat_wire.error_body(error)
         if body is None:
             return super().create_error_response(message, err_type, status_code, param)
-        return ORJSONResponse(content=body, status_code=status_code)
+        response = ORJSONResponse(content=body, status_code=status_code)
+        log_client_error(response, err_type, message)
+        return response
 
     def _process_tool_call_id(
         self,
@@ -3288,7 +3380,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         finish_reason["matched"] = None
                     return ToolCallProcessingResult(tool_calls, text, finish_reason)
                 except Exception as e:
-                    logger.error(f"Tool call parsing error: {e}")
+                    logger.error(f"Tool call parsing error: {redact_exception(e)}")
                     return ToolCallProcessingResult(None, text, finish_reason)
 
             if is_required and detector_owns_format:
@@ -3346,7 +3438,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     )
                 return ToolCallProcessingResult(tool_calls, "", finish_reason)
             except Exception as e:
-                logger.error(f"Tool call parsing error: {e}")
+                logger.error(f"Tool call parsing error: {redact_exception(e)}")
                 logger.debug("Unparsed required tool call output: %r", text[:2000])
                 finish_reason["type"] = original_finish_type
                 return ToolCallProcessingResult(None, text, finish_reason)
@@ -3793,9 +3885,19 @@ class OpenAIServingChat(OpenAIServingBase):
                 yield f"data: {chunk.model_dump_json(context=wire.serialization_context)}\n\n"
 
             # Yield tool calls
+            if request.parallel_tool_calls is False:
+                calls, parser.first_valid_tool_index = first_valid_tool_calls(
+                    calls,
+                    getattr(parser, "first_valid_tool_index", None),
+                    {tool.function.name for tool in effective_tools or []},
+                )
             for call_item in calls:
                 # Mark that this choice has tool calls
                 has_tool_calls[index] = True
+                # With parallel_tool_calls=false the one call kept is index 0.
+                call_index = (
+                    0 if request.parallel_tool_calls is False else call_item.tool_index
+                )
 
                 call_internal = wire.internal_content(
                     index, call_item.source_text, kind="tool"
@@ -3815,7 +3917,7 @@ class OpenAIServingChat(OpenAIServingBase):
 
                 tool_call = ToolCall(
                     id=tool_call_id,
-                    index=call_item.tool_index,
+                    index=call_index,
                     function=FunctionResponse(
                         name=function_name,
                         arguments=call_item.parameters,
@@ -3826,14 +3928,14 @@ class OpenAIServingChat(OpenAIServingBase):
                     tool_call_deltas = [
                         ToolCall(
                             id=tool_call_id,
-                            index=call_item.tool_index,
+                            index=call_index,
                             function=FunctionResponse(name=function_name, arguments=""),
                         )
                     ]
                     if call_item.parameters:
                         tool_call_deltas.append(
                             ToolCall(
-                                index=call_item.tool_index,
+                                index=call_index,
                                 function=FunctionResponse(
                                     arguments=call_item.parameters
                                 ),
@@ -3915,6 +4017,10 @@ class OpenAIServingChat(OpenAIServingBase):
             return None
         if tool_index in _incomplete_tool_call_indices(parser):
             return None
+        if request.parallel_tool_calls is False and tool_index != getattr(
+            parser, "first_valid_tool_index", None
+        ):
+            return None
 
         # Get expected vs actual arguments
         expected_args = detector.prev_tool_call_arr[tool_index].get("arguments", {})
@@ -3935,7 +4041,7 @@ class OpenAIServingChat(OpenAIServingBase):
             # Create tool call chunk with remaining arguments
             tool_call = ToolCall(
                 id=None,  # No ID for argument deltas
-                index=tool_index,
+                index=0 if request.parallel_tool_calls is False else tool_index,
                 function=FunctionResponse(
                     name=None,  # No name for argument deltas
                     arguments=remaining_call,

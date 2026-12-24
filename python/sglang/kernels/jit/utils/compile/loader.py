@@ -216,7 +216,12 @@ def load_jit(
         # meant to be a shared mount, where two machines can hold the same pid.
         staging = scope / f".staging-{uuid.uuid4().hex}"
         try:
-            library = ninja.build(spec=spec, build_dir=staging, build_file=build_file)
+            from sglang.srt.observability.compile_time import compiling
+
+            with compiling("sglang_jit"):
+                library = ninja.build(
+                    spec=spec, build_dir=staging, build_file=build_file
+                )
             # Loaded before publishing, so a broken artifact never becomes a
             # leaf that later runs have to discover and discard.
             module = _load(library)

@@ -158,10 +158,20 @@ class WatchdogRaw:
                     watchdog_last_time = current
             time.sleep(self.watchdog_timeout / 2)
 
-        if self.dump_info is not None and (info_msg := self.dump_info()):
-            logger.error(f"{self.debug_name} debug info:\n{info_msg}")
+        # Diagnostics can touch the GPU (e.g. the mamba page census calls .tolist() on a device tensor). On a
+        # wedged GPU that never returns, and the SIGQUIT below would never be sent. Bound them.
+        def _diagnostics():
+            if self.dump_info is not None and (info_msg := self.dump_info()):
+                logger.error(f"{self.debug_name} debug info:\n{info_msg}")
+            pyspy_dump_schedulers()
 
-        pyspy_dump_schedulers()
+        _diag = threading.Thread(target=_diagnostics, daemon=True)
+        _diag.start()
+        _diag.join(float(os.environ.get("SGLANG_WATCHDOG_DUMP_TIMEOUT_S", "30")))
+        if _diag.is_alive():
+            logger.error(
+                f"{self.debug_name} watchdog diagnostics did not finish (GPU hung?); crashing anyway"
+            )
         logger.error(
             f"{self.debug_name} watchdog timeout "
             f"({self.watchdog_timeout=}, {self.soft=})"

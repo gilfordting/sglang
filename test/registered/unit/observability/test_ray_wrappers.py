@@ -288,11 +288,22 @@ class TestTokenizerLatencyAccounting(_TokenizerCollectorCase):
                 get_interval=lambda: 0.2,
                 get_e2e_latency=lambda: 1.0,
                 get_time_per_output_token=lambda completion_tokens: None,
+                get_decode_throughput=lambda completion_tokens: None,
                 set_last_time=lambda: None,
+                created_time=0.0,
+                first_token_time=0.0,
+                finished_time=0.0,
+                tokenize_start_time=0.0,
+                tokenize_finish_time=0.0,
+                mm_preprocess_s=0.0,
+                phase_times=None,
             ),
         )
         request_stats = SimpleNamespace(
-            prompt_tokens=100, cached_tokens=0, cached_tokens_details=None
+            prompt_tokens=100,
+            cached_tokens=0,
+            cached_tokens_details=None,
+            time_stats=None,
         )
         for j, count in enumerate(completion_tokens):
             last = j == len(completion_tokens) - 1

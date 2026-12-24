@@ -962,6 +962,31 @@ mod tests {
         // Startup phases are reported to the main process, not the frontend.
         "sglang:startup_time_seconds",
         "sglang:startup_cuda_graph_time_seconds",
+        // Modal base: Python frontend only. Families the Modal SGLang base's patches add to
+        // TokenizerMetricsCollector; this frontend does not record them, so a deployment on it
+        // does not export them.
+        "sglang:decode_throughput",
+        "sglang:mm_items_total",
+        "sglang:mm_item_bytes",
+        "sglang:mm_item_load_seconds",
+        "sglang:mm_fetch_seconds",
+        "sglang:mm_fetch_bytes_total",
+        "sglang:mm_video_frames",
+        "sglang:mm_video_duration_seconds",
+        "sglang:mm_video_decode_seconds",
+        "sglang:request_interarrival_seconds",
+        "sglang:request_interarrival_squared_seconds_total",
+        "sglang:request_arrivals_per_second",
+        "sglang:request_arrivals_per_second_squared_total",
+        "sglang:request_ttft_phase_seconds",
+        "sglang:request_decode_phase_seconds",
+        "sglang:request_decode_iterations_total",
+        "sglang:request_retractions_total",
+        "sglang:request_breakdown_requests_total",
+        "sglang:request_breakdown_seconds_total",
+        "sglang:request_breakdown_counts_total",
+        "sglang:event_loop_lag_seconds",
+        "sglang:request_write_delay_seconds",
     ];
 
     fn fixture() -> Fixture {

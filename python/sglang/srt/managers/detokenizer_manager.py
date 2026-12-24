@@ -15,7 +15,7 @@
 
 import logging
 import signal
-import traceback
+import time
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -25,6 +25,10 @@ import setproctitle
 import torch
 import zmq
 
+from sglang.srt.observability.log_redaction import (
+    format_exception_traceback,
+    redact_exception_logs,
+)
 from sglang.srt.beam_search.output import (
     decode_beam_search_output,
     is_beam_search_batch,
@@ -147,6 +151,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         )
         configure_gc_logging("Detokenizer Manager")
 
+        self.enable_trace = get_observability().enable_trace
         if get_observability().enable_metrics:
             start_cpu_monitor_thread("detokenizer")
 
@@ -404,6 +409,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         return ipcs
 
     def handle_batch_token_id_out(self, recv_obj: BatchTokenIDOutput):
+        start_time = time.perf_counter()
         maybe_perturb_batch_token_id_out(recv_obj)
         states = self._update_detokenize_states(recv_obj)
         headers = [None if s is None else s.header for s in states]
@@ -425,7 +431,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         )
         routed_experts = self._b64_encode_per_request(recv_obj.routed_experts)
         indexer_topk = self._b64_encode_per_request(recv_obj.indexer_topk)
-        return BatchStrOutput(
+        output = BatchStrOutput(
             rids=recv_obj.rids,
             http_worker_ipcs=self._route_rows(recv_obj, headers),
             finished_reasons=recv_obj.finished_reasons,
@@ -470,6 +476,9 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             beam_search_output=recv_obj.beam_search_output,
             dp_ranks=recv_obj.dp_ranks,
         )
+        if self.enable_trace:
+            output.detokenize_duration = time.perf_counter() - start_time
+        return output
 
     def handle_detokenize_release_req(self, recv_req: DetokenizeReleaseReq):
         self.detokenize_state_table.release(recv_req.rid)
@@ -489,6 +498,14 @@ def run_detokenizer_process(
     detokenizer_manager_class=DetokenizerManager,
 ):
     kill_itself_when_parent_died()
+    # Ignore the orchestrator's group-delivered stop bundle (SIGTERM+SIGINT):
+    # shutdown is coordinated by the tokenizer manager, which drains in-flight
+    # requests and then stops workers explicitly. SIGKILL/SIGQUIT still work.
+    # Use a no-op handler, not SIG_IGN: SIG_IGN is inherited across exec, so
+    # helpers this process spawns (DeepGEMM's MLOPart MPS daemon) would ignore
+    # the SIGTERM their parent uses to stop them, and startup would hang.
+    signal.signal(signal.SIGINT, lambda *_: None)
+    signal.signal(signal.SIGTERM, lambda *_: None)
     setproctitle.setproctitle("sglang::detokenizer")
     load_plugins()
     configure_logger(server_args)
@@ -498,12 +515,14 @@ def run_detokenizer_process(
     manager = None
     try:
         manager = detokenizer_manager_class(server_args, port_args)
+        # Exceptions past this point come from request output.
+        redact_exception_logs()
         if get_serving().tokenizer_worker_num == 1:
             manager.event_loop()
         else:
             manager.multi_http_worker_event_loop()
     except Exception:
-        logger.error(f"DetokenizerManager hit an exception: {traceback.format_exc()}")
+        logger.error(f"DetokenizerManager hit an exception: {format_exception_traceback()}")
         if manager is not None:
             manager.maybe_clear_socket_mapping()
         parent_process.send_signal(signal.SIGQUIT)

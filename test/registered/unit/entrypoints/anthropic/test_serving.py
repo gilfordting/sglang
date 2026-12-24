@@ -445,6 +445,43 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertIn("https://docs.sglang.ai", tool_message["content"])
         self.assertIn("Anthropic API notes", tool_message["content"])
 
+    def test_tool_result_document_blocks_are_accepted(self):
+        """Claude Code's Read tool returns a PDF as a `document` block inside a
+        tool_result; rejecting the block type 400'd the whole request."""
+        request = self._tool_result_request(
+            [
+                {
+                    "type": "document",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "application/pdf",
+                        "data": "JVBERi0xLjQK",
+                    },
+                    "title": "report.pdf",
+                },
+                {
+                    "type": "document",
+                    "source": {
+                        "type": "text",
+                        "media_type": "text/plain",
+                        "data": "plain body",
+                    },
+                },
+            ]
+        )
+
+        chat_request = self._serving()._convert_to_chat_completion_request(request)
+        (tool_message,) = [
+            msg
+            for msg in chat_request.model_dump()["messages"]
+            if msg["role"] == "tool"
+        ]
+
+        content = str(tool_message["content"])
+        self.assertIn("report.pdf", content)
+        self.assertIn("application/pdf document omitted", content)
+        self.assertIn("plain body", content)
+
     def test_mixed_tool_reference_content_preserves_part_order(self):
         request = self._tool_result_request(
             [

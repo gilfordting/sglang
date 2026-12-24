@@ -27,7 +27,6 @@ import pickle
 import signal
 import sys
 import threading
-import traceback
 import zlib
 from functools import lru_cache
 from multiprocessing import shared_memory
@@ -67,11 +66,16 @@ from sglang.srt.managers.load_snapshot import (
     zmq_reader_owner,
 )
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
+from sglang.srt.observability.log_redaction import (
+    redact_exception_logs,
+    traceback_for_log,
+)
 from sglang.srt.observability.trace import process_tracing_init
 from sglang.srt.runtime_context import get_observability
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.utils import (
     configure_logger,
+    ignore_group_stop_signals,
     kill_itself_when_parent_died,
     kill_process_tree,
 )
@@ -248,6 +252,8 @@ _UNCHECKED_LENGTH_FIELDS = frozenset(
         "tensor_embeddings",
     }
 )
+# Per-batch values that every sub-batch keeps whole.
+_PER_BATCH_FIELDS = frozenset({"detokenize_duration"})
 _NOT_SPLIT_FIELDS = frozenset(
     {
         "rids",
@@ -268,11 +274,15 @@ def _handle_output_by_index(output, i):
         return output
 
     split_fields = {
-        field.name: _extract_field_by_index(
-            output,
-            field.name,
-            i,
-            check_length=field.name not in _UNCHECKED_LENGTH_FIELDS,
+        field.name: (
+            getattr(output, field.name)
+            if field.name in _PER_BATCH_FIELDS
+            else _extract_field_by_index(
+                output,
+                field.name,
+                i,
+                check_length=field.name not in _UNCHECKED_LENGTH_FIELDS,
+            )
         )
         for field in _cached_output_fields(type(output))
         if field.name not in _NOT_SPLIT_FIELDS
@@ -298,11 +308,15 @@ def _handle_output_by_indices(output: Any, indices: List[int]) -> Any:
         raise _CannotSplitBatch(f"Cannot split {type(output)}")
 
     split_fields = {
-        field.name: _extract_field_by_indices(
-            output,
-            field.name,
-            indices,
-            check_length=field.name not in _UNCHECKED_LENGTH_FIELDS,
+        field.name: (
+            object.__getattribute__(output, field.name)
+            if field.name in _PER_BATCH_FIELDS
+            else _extract_field_by_indices(
+                output,
+                field.name,
+                indices,
+                check_length=field.name not in _UNCHECKED_LENGTH_FIELDS,
+            )
         )
         for field in _cached_output_fields(type(output))
         if field.name not in _NOT_SPLIT_FIELDS
@@ -609,6 +623,9 @@ def run_multi_detokenizer_router_process(
     enable_metrics: bool,
 ):
     kill_itself_when_parent_died()
+    # Every detokenized output passes through this router, so it must outlive
+    # a group-delivered stop bundle for the tokenizer manager's drain to finish.
+    ignore_group_stop_signals()
     setproctitle.setproctitle("sglang::detokenizer_router")
     configure_logger(server_args)
     parent_process = psutil.Process().parent()
@@ -618,10 +635,11 @@ def run_multi_detokenizer_router_process(
         if enable_metrics:
             start_cpu_monitor_thread("detokenizer_router")
         router = MultiDetokenizerRouter(ipc_name_list, port_args)
+        redact_exception_logs()
         router.event_loop()
-    except Exception:
+    except Exception as e:
         logger.error(
-            f"MultiDetokenizerRouter hit an exception: {traceback.format_exc()}"
+            f"MultiDetokenizerRouter hit an exception: {traceback_for_log(e)}"
         )
         if router is not None:
             router.socket_mapping.clear_all_sockets()
@@ -635,14 +653,20 @@ async def print_exception_wrapper(func):
     """
     try:
         await func()
-    except Exception:
-        logger.error(f"MultiTokenizerRouter hit an exception: {traceback.format_exc()}")
-        if hasattr(func, "__self__") and isinstance(
-            func.__self__, MultiTokenizerRouter
-        ):
-            func.__self__.dump_requests_before_crash()
-        kill_process_tree(os.getpid(), include_parent=True)
-        sys.exit(1)
+    except Exception as e:
+        # The router runs in the launcher, which keeps exception messages in its
+        # other logs, so redact this request-path traceback here.
+        try:
+            logger.error(
+                f"MultiTokenizerRouter hit an exception: {traceback_for_log(e)}"
+            )
+            if hasattr(func, "__self__") and isinstance(
+                func.__self__, MultiTokenizerRouter
+            ):
+                func.__self__.dump_requests_before_crash()
+        finally:
+            kill_process_tree(os.getpid(), include_parent=True)
+            sys.exit(1)
 
 
 def get_main_process_id() -> int:

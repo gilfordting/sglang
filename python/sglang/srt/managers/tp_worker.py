@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 import torch
 
@@ -297,6 +297,8 @@ class TpModelWorker(BaseTpWorker):
         draft_attention_backend: Optional[str] = None,
         random_seed: Optional[int] = None,
         load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+        processor: Optional[Any] = None,
+        tokenizer: Optional[Any] = None,
     ):
         # Parse args
         self.server_args = server_args
@@ -332,23 +334,34 @@ class TpModelWorker(BaseTpWorker):
             self.tokenizer = self.processor = None
         else:
             if self.model_config.is_multimodal:
-                self.processor = get_processor(
-                    get_serving().tokenizer_path,
-                    tokenizer_mode=get_serving().tokenizer_mode,
-                    trust_remote_code=get_model().trust_remote_code,
-                    revision=get_model().revision,
-                    tokenizer_backend=get_serving().tokenizer_backend,
-                    model_name=get_model().model_path,
-                )
-                self.tokenizer = get_tokenizer_from_processor(self.processor)
+                if processor is not None:
+                    self.processor = processor
+                    self.tokenizer = (
+                        tokenizer
+                        if tokenizer is not None
+                        else get_tokenizer_from_processor(self.processor)
+                    )
+                else:
+                    self.processor = get_processor(
+                        get_serving().tokenizer_path,
+                        tokenizer_mode=get_serving().tokenizer_mode,
+                        trust_remote_code=get_model().trust_remote_code,
+                        revision=get_model().revision,
+                        tokenizer_backend=get_serving().tokenizer_backend,
+                        model_name=get_model().model_path,
+                    )
+                    self.tokenizer = get_tokenizer_from_processor(self.processor)
             else:
-                self.tokenizer = get_tokenizer(
-                    get_serving().tokenizer_path,
-                    tokenizer_mode=get_serving().tokenizer_mode,
-                    trust_remote_code=get_model().trust_remote_code,
-                    revision=get_model().revision,
-                    tokenizer_backend=get_serving().tokenizer_backend,
-                )
+                if tokenizer is not None:
+                    self.tokenizer = tokenizer
+                else:
+                    self.tokenizer = get_tokenizer(
+                        get_serving().tokenizer_path,
+                        tokenizer_mode=get_serving().tokenizer_mode,
+                        trust_remote_code=get_model().trust_remote_code,
+                        revision=get_model().revision,
+                        tokenizer_backend=get_serving().tokenizer_backend,
+                    )
         self.device = self.model_runner.device
 
         # Init nccl groups

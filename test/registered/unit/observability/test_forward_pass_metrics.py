@@ -12,7 +12,7 @@ from contextlib import nullcontext
 from functools import partial
 from itertools import count
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import ANY, Mock, call, patch
 
 import prometheus_client
 import torch
@@ -205,8 +205,8 @@ class TestDeviceTimerCapture(unittest.TestCase):
         self.assertEqual(
             reporter.call_args_list,
             [
-                call(t=0.002, category="extend"),
-                call(t=0.005, category="decode"),
+                call(t=0.002, category="extend", cpu_launch_s=ANY),
+                call(t=0.005, category="decode", cpu_launch_s=ANY),
             ],
         )
         timer._report()
@@ -228,7 +228,9 @@ class TestDeviceTimerCapture(unittest.TestCase):
         interval.elapsed_time.assert_called_once_with()
         (segment,) = segments
         self.assertEqual(segment.elapsed_seconds, 0.007)
-        self.assertEqual(dict(segment.metadata), {"category": "test"})
+        self.assertEqual(
+            dict(segment.metadata), {"category": "test", "cpu_launch_s": ANY}
+        )
         interval.metadata["category"] = "changed"
         self.assertEqual(segment.metadata["category"], "test")
         with self.assertRaises(TypeError):
@@ -281,7 +283,7 @@ class TestDeviceTimerCapture(unittest.TestCase):
         timer.add_reporter(late)
         timer._report()
         for reporter in (original, late):
-            reporter.assert_called_once_with(t=0.007, category="test")
+            reporter.assert_called_once_with(t=0.007, category="test", cpu_launch_s=ANY)
         ready = Mock()
         timing.when_ready(ready)
         ready.assert_called_once_with(0.007)

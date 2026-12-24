@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 import msgspec
 from typing_extensions import Self
 
+from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.metrics_collector import (
@@ -339,6 +340,8 @@ class ReqTimeStatsBase:
         bootstrap_room: Optional[int],
         external_trace_header: Optional[Dict[str, str]] = None,
     ):
+        if rid.startswith(HEALTH_CHECK_RID_PREFIX):
+            return
         if is_async_tracing_available():
             self.trace_ctx = TraceReqContextAsync(
                 rid=rid,
@@ -430,6 +433,13 @@ class APIServerReqTimeStats(ReqTimeStatsBase):
     api_server_dispatch_time: float = 0.0
     api_server_dispatch_finish_time: float = 0.0
     response_sent_to_client_time: float = 0.0
+    detokenize_total_duration: float = 0.0
+    detokenize_batches: int = 0
+
+    # Phase accounting (request_phases.py); tokenizer-process only.
+    phase_times: Optional[Dict[str, float]] = None  # from the HTTP serving layer
+    tokenize_start_time: float = 0.0
+    mm_preprocess_s: float = 0.0
 
     def set_created_time(self, ts=None):
         ts = ts or time.perf_counter()
@@ -454,6 +464,9 @@ class APIServerReqTimeStats(ReqTimeStatsBase):
             # closed below, so they must be merged in here rather than by the caller.
             attrs = dict(span_attrs) if span_attrs else {}
             attrs.update(self.convert_to_gen_ai_span_attrs())
+            if self.detokenize_batches:
+                attrs["detokenize.total_ms"] = self.detokenize_total_duration * 1000
+                attrs["detokenize.batches"] = self.detokenize_batches
             self.trace_ctx.trace_req_finish(
                 convert_time_to_realtime_ns(ts), attrs=attrs
             )
@@ -501,6 +514,10 @@ class APIServerReqTimeStats(ReqTimeStatsBase):
                 convert_time_to_realtime_ns(ts),
                 thread_finish_flag=True,
             )
+
+    def add_detokenize_duration(self, duration: float):
+        self.detokenize_total_duration += duration
+        self.detokenize_batches += 1
 
     def set_response_sent_to_client_time(self, ts=None):
         ts = ts or time.perf_counter()
@@ -667,13 +684,54 @@ class SchedulerOutputTimeStats(
     forward_entry_time: Optional[float] = None
     prefill_finished_time: Optional[float] = None
     queue_time: float = 0.0
+    # PD decode only, phase accounting: the first local prebuilt completion,
+    # after KV transfer. Not in meta_info at v1.0.0, which never carried it.
+    decode_prebuilt_finish_time: Optional[float] = None
+    # PD decode only, for phase accounting: entry to the prealloc queue (waiting
+    # for a decode slot) and to the transfer queue (waiting for the KV).
+    decode_prealloc_queue_entry_time: Optional[float] = None
+    decode_transfer_queue_entry_time: Optional[float] = None
+
+    # Phase accounting (request_phases.py), read by the tokenizer's metrics only.
+    # Never in meta_info. Timestamps are wall-clock like the ones above.
+    scheduler_recv_time: Optional[float] = None
+    wait_queue_entry_time: Optional[float] = None
+    own_decode_s: float = 0.0
+    prefill_interrupt_s: float = 0.0
+    retract_s: float = 0.0
+    decode_iters: int = 0
+    retract_count: int = 0
+    decode_batch_reqs_sum: int = 0
+    decode_batch_ctx_sum: int = 0
+    prefill_interrupt_count: int = 0
+    longest_gap_s: float = 0.0
 
     def to_meta_info(self) -> Dict[str, float]:
         return {
             key: value
             for key, value in msgspec.structs.asdict(self).items()
-            if value is not None
+            if value is not None and key not in _PHASE_ONLY_FIELDS
         }
+
+
+_PHASE_ONLY_FIELDS = frozenset(
+    {
+        "scheduler_recv_time",
+        "wait_queue_entry_time",
+        "decode_prebuilt_finish_time",
+        "decode_prealloc_queue_entry_time",
+        "decode_transfer_queue_entry_time",
+        "own_decode_s",
+        "prefill_interrupt_s",
+        "retract_s",
+        "decode_iters",
+        "retract_count",
+        "decode_batch_reqs_sum",
+        "decode_batch_ctx_sum",
+        "prefill_interrupt_count",
+        "longest_gap_s",
+    }
+)
 
 
 def _stamped_realtime(time_value: float) -> Optional[float]:
@@ -750,6 +808,22 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
     _storage_prefetch_wait: Optional[PollTimer] = None
     _storage_staging_wait: Optional[PollTimer] = None
 
+    # Phase accounting (request_phases.SchedulerPhaseAccountant). Durations must
+    # not end in "time": __setstate__ clock-rebases those.
+    own_decode_s: float = 0.0
+    prefill_interrupt_s: float = 0.0
+    retract_s: float = 0.0
+    decode_iters: int = 0
+    retract_count: int = 0
+    _retract_start: Optional[float] = None
+    # Decode-slowness causes, summed over the decode passes this request was in.
+    decode_batch_reqs_sum: int = 0  # batch size per pass (mean: / decode_iters)
+    decode_batch_ctx_sum: int = (
+        0  # batch context tokens per pass (mean: / decode_iters)
+    )
+    prefill_interrupt_count: int = 0  # prefill passes that stalled it
+    longest_gap_s: float = 0.0  # longest single pass it waited through
+
     def to_output_time_stats(self) -> Optional[SchedulerOutputTimeStats]:
         if not self.enable_metrics:
             return None
@@ -763,6 +837,26 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
             storage_staging_wait=_finished_wait(
                 self.storage_staging_wait_s, self._storage_staging_wait
             ),
+            scheduler_recv_time=_stamped_realtime(self.scheduler_recv_time),
+            wait_queue_entry_time=_stamped_realtime(self.wait_queue_entry_time),
+            decode_prebuilt_finish_time=_stamped_realtime(
+                self.decode_prebuilt_finish_time
+            ),
+            decode_prealloc_queue_entry_time=_stamped_realtime(
+                self.decode_prealloc_queue_entry_time
+            ),
+            decode_transfer_queue_entry_time=_stamped_realtime(
+                self.decode_transfer_queue_entry_time
+            ),
+            own_decode_s=self.own_decode_s,
+            prefill_interrupt_s=self.prefill_interrupt_s,
+            retract_s=self.retract_s,
+            decode_iters=self.decode_iters,
+            retract_count=self.retract_count,
+            decode_batch_reqs_sum=self.decode_batch_reqs_sum,
+            decode_batch_ctx_sum=self.decode_batch_ctx_sum,
+            prefill_interrupt_count=self.prefill_interrupt_count,
+            longest_gap_s=self.longest_gap_s,
         )
 
     def set_scheduler_recv_time(self, ts=None):
@@ -799,6 +893,9 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
 
     def set_retract_time(self, ts=None):
         ts = ts or time.perf_counter()
+        if self._retract_start is None:
+            self._retract_start = ts
+            self.retract_count += 1
         # retract
         self.last_forward_entry_time = 0.0
         self.last_prefill_finished_time = 0.0
@@ -944,6 +1041,7 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
         elif self.last_prefill_finished_time == 0.0:
             # retract
             self.last_prefill_finished_time = ts
+            self._end_retraction(ts)
             if self.last_chunked_prefill_finish_time > 0:
                 self.trace_slice(
                     RequestStage.PREFILL_CHUNKED_FORWARD,
@@ -1005,9 +1103,15 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
         if forward_mode.is_decode():
             self.last_decode_scheduled_time = ts
 
+    def _end_retraction(self, ts: float):
+        if self._retract_start is not None:
+            self.retract_s += max(ts - self._retract_start, 0.0)
+            self._retract_start = None
+
     def set_completion_time(self, ts=None):
         ts = ts or time.perf_counter()
         self.completion_time = ts
+        self._end_retraction(ts)
 
         if self.trace_ctx.tracing_enable:
             self.trace_ctx.abort()

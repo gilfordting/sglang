@@ -1,8 +1,10 @@
 import inspect
 import logging
-from typing import Dict, List, Literal, Optional, Set, Tuple, Type, Union
+from functools import partial
+from typing import Callable, Dict, List, Literal, Optional, Set, Tuple, Type, Union
 
 from sglang.srt.arg_groups.choices import removed_choice_message
+from sglang.srt.observability.log_redaction import redact_exception, redact_text
 from sglang.srt.entrypoints.openai.protocol import (
     LegacyStructuralTagResponseFormat,
     StructuralTagResponseFormat,
@@ -58,6 +60,15 @@ from sglang.srt.function_call.qwen3_coder_detector import Qwen3CoderDetector
 from sglang.srt.function_call.qwen25_detector import Qwen25Detector
 from sglang.srt.function_call.spark25_detector import Spark25Detector
 from sglang.srt.function_call.step3_detector import Step3Detector
+from sglang.srt.function_call.tool_grammar_check import (
+    UNCHECKED,
+    GrammarKey,
+    cached_decision,
+    grammar_key,
+    key_error,
+    store_decision,
+    tool_grammar_error,
+)
 from sglang.srt.function_call.trinity_detector import TrinityDetector
 from sglang.srt.function_call.utils import (
     _get_tool_schema_defs,
@@ -346,6 +357,110 @@ class FunctionCallParser:
         parallel_tool_calls: bool = True,
         thinking_mode: bool = False,
     ) -> Optional[ToolCallConstraint]:
+        build = partial(
+            self._get_structure_constraint,
+            parallel_tool_calls=parallel_tool_calls,
+            thinking_mode=thinking_mode,
+        )
+        constraint = build(tool_choice)
+        key = grammar_key(constraint)
+        if key is None:
+            return constraint
+        demoted = cached_decision(key)
+        if demoted is UNCHECKED:
+            demoted = self._demote_uncompilable_tools(build, tool_choice, key)
+            store_decision(key, demoted)
+        if demoted is None:
+            return None
+        if not demoted:
+            return constraint
+        return self._constraint_for(build, set(demoted), tool_choice)
+
+    def _enforced_tools(self) -> List[str]:
+        return [
+            tool.function.name
+            for tool in self.tools
+            if tool.function.strict
+            or self.tool_strict_level >= ToolStrictLevel.PARAMETER
+        ]
+
+    def _demote_uncompilable_tools(
+        self,
+        build: Callable[..., Optional[ToolCallConstraint]],
+        tool_choice: Union[ToolChoice, Literal["auto", "required"]],
+        key: GrammarKey,
+    ) -> Optional[Tuple[str, ...]]:
+        error = key_error(key)
+        if error is None:
+            return ()
+        enforced = tuple(self._enforced_tools())
+        failing = tuple(
+            name
+            for name in enforced
+            if tool_grammar_error(
+                self._constraint_for(build, {name}, "required", only=name)
+            )
+        )
+        for demoted in (failing, enforced):
+            if demoted and (
+                tool_grammar_error(
+                    self._constraint_for(build, set(demoted), tool_choice)
+                )
+                is None
+            ):
+                logger.warning(
+                    "Tool-call grammar failed to compile (%s); serving %d of %d "
+                    "strict tools without schema enforcement",
+                    redact_text(error),
+                    len(demoted),
+                    len(enforced),
+                )
+                return demoted
+        logger.warning(
+            "Tool-call grammar failed to compile (%s); serving the request "
+            "without a tool-call grammar",
+            redact_text(error),
+        )
+        return None
+
+    def _constraint_for(
+        self,
+        build: Callable[..., Optional[ToolCallConstraint]],
+        demoted: Set[str],
+        tool_choice: Union[ToolChoice, Literal["auto", "required"]],
+        only: Optional[str] = None,
+    ) -> Optional[ToolCallConstraint]:
+        tools, level = self.tools, self.tool_strict_level
+        enforced = set(self._enforced_tools())
+        self.tools = [
+            tool.model_copy(
+                update={
+                    "function": tool.function.model_copy(
+                        update={
+                            "strict": only is not None
+                            or (
+                                tool.function.name in enforced
+                                and tool.function.name not in demoted
+                            )
+                        }
+                    )
+                }
+            )
+            for tool in tools
+            if only is None or tool.function.name == only
+        ]
+        self.tool_strict_level = min(level, ToolStrictLevel.FUNCTION)
+        try:
+            return build(tool_choice)
+        finally:
+            self.tools, self.tool_strict_level = tools, level
+
+    def _get_structure_constraint(
+        self,
+        tool_choice: Union[ToolChoice, Literal["auto", "required"]],
+        parallel_tool_calls: bool = True,
+        thinking_mode: bool = False,
+    ) -> Optional[ToolCallConstraint]:
         """
         Returns the appropriate structure constraint for tool calls based on the tool_choice.
         The constraint is used to guide the model's output format.
@@ -448,5 +563,5 @@ class FunctionCallParser:
                 )
                 return ("json_schema", json_schema)
         except Exception as e:
-            logger.error(f"Error getting structure constraint: {e}")
+            logger.error(f"Error getting structure constraint: {redact_exception(e)}")
             return None

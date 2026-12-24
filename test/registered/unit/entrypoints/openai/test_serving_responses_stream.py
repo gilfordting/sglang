@@ -1106,6 +1106,36 @@ class MultiToolCallStreamingOrderTestCase(CustomTestCase):
         # The call must not be split across two items by the reordering.
         self.assertEqual(len([k for _, k in added if k == "function_call"]), 1)
 
+    def test_parallel_tool_calls_false_streams_only_the_first_call(self):
+        full = self.weather + "\n" + self.time
+        request = ResponsesRequest(
+            model="x",
+            input="weather and time",
+            store=False,
+            parallel_tool_calls=False,
+            tools=[
+                {"type": "function", "name": n, "parameters": {"type": "object"}}
+                for n in ("get_weather", "get_time")
+            ],
+        )
+        chunks = [engine_chunk(t) for t in (self.weather, full)]
+        chunks.append(engine_chunk(full, finish=True))
+        seq = StreamFixture(self.serving, request).run_seq(chunks)
+
+        self.assertEqual(
+            [k for _, k in self._added(seq) if k == "function_call"], ["function_call"]
+        )
+        self.assertEqual([i["name"] for i in self._done_calls(seq)], ["get_weather"])
+        (completed,) = [p for t, p in seq if t == "response.completed"]
+        self.assertEqual(
+            [
+                o["name"]
+                for o in completed["response"]["output"]
+                if o["type"] == "function_call"
+            ],
+            ["get_weather"],
+        )
+
     def test_call_tail_prose_and_next_call_in_one_delta(self):
         """One delta closing tool1, carrying prose, and opening tool2 needs both
         orders at once: tool1's trailing "}" must be drained before the prose

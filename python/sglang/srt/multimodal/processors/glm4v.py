@@ -1,6 +1,7 @@
 import asyncio
 import json
 import math
+import time
 from typing import List, Tuple, Union
 
 import numpy as np
@@ -18,6 +19,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
+from sglang.srt.observability.media_metrics import observe_video_decode
 from sglang.srt.utils import print_warning_once
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
@@ -495,7 +497,9 @@ def glm_sample_and_decode_sync(vr, video_config=None, video_processor=None):
         )
     if not indices:
         raise ValueError("Video frame sampling produced no frames")
+    decode_start = time.perf_counter()
     frames = glm_decode_frames_at(vr, indices, video_config)
+    observe_video_decode(len(indices), duration, time.perf_counter() - decode_start)
     return frames, _glm_video_metadata(len(vr), fps, duration, indices)
 
 

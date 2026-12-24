@@ -146,7 +146,13 @@ class TestSchedulerStageMetricsRecorder(CustomTestCase):
 
     def test_forward_query_distinguishes_queued_active_and_completed_intervals(self):
         samples = []
-        timer = DeviceTimer(lambda **sample: samples.append(sample))
+
+        def record(**sample):
+            # CPU launch time is wall-clock; check it exists, compare the rest.
+            self.assertGreaterEqual(sample.pop("cpu_launch_s"), 0.0)
+            samples.append(sample)
+
+        timer = DeviceTimer(record)
         start, end, next_start, next_end = (
             Mock(query=Mock(return_value=False)) for _ in range(4)
         )

@@ -428,9 +428,9 @@ class DeveloperMessageTestCase(CustomTestCase):
 class ModelValidationTestCase(CustomTestCase):
     def test_model_validation(self):
         serving = make_serving()
-        error = serving._validate_model("__no_such_model__")
-        self.assertIsNotNone(error)
-        self.assertEqual(error.status_code, 404)
+        # Any name is served, as on /v1/chat/completions (Modal base patch
+        # responses-accept-any-model-name).
+        self.assertIsNone(serving._validate_model("__no_such_model__"))
         self.assertIsNone(serving._validate_model(None))
         self.assertIsNone(serving._validate_model("x"))
         self.assertIsNone(serving._validate_model("x:my-adapter"))

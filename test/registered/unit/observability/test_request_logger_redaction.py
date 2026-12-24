@@ -173,6 +173,17 @@ class TestRequestLogRedaction(CustomTestCase):
         dumped = json.dumps(transformed)
         self.assertNotIn(SECRET, dumped)
 
+    def test_metadata_levels_skip_prompt_token_ids_in_the_output(self):
+        for level in (0, 1):
+            _, _, out_skip_names = request_logger.RequestLogger(
+                log_requests=True,
+                log_requests_level=level,
+                log_requests_format="text",
+                log_requests_target=None,
+            ).metadata
+            self.assertIn("prompt_token_ids", out_skip_names, f"level={level}")
+            self.assertIn("output_ids", out_skip_names, f"level={level}")
+
     def test_redaction_walk_is_bounded_by_max_length(self):
         for level in (0, 1, 2, 3):
             max_length, skip_names, _ = request_logger.RequestLogger(

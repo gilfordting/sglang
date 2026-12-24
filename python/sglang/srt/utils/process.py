@@ -38,6 +38,7 @@ __all__ = [
     "delete_directory",
     "set_gpu_proc_affinity",
     "kill_itself_when_parent_died",
+    "ignore_group_stop_signals",
 ]
 
 
@@ -238,3 +239,27 @@ def kill_itself_when_parent_died():
         logger.warning(
             "kill_itself_when_parent_died is only supported on linux and macOS."
         )
+
+
+def _noop_stop_signal_handler(signum, frame):
+    pass
+
+
+def ignore_group_stop_signals():
+    """Keep a worker subprocess alive through group-delivered SIGTERM/SIGINT.
+
+    Orchestrators deliver a stop event to the whole process group (Modal sends
+    SIGTERM and SIGINT together). Shutdown is coordinated by the tokenizer
+    manager, which drains in-flight requests and then stops its workers
+    explicitly, so a worker must not die at signal time. SIGKILL and SIGQUIT
+    still work.
+
+    Installs a no-op handler, not SIG_IGN: an ignored disposition is inherited
+    across exec, so helpers this process spawns (DeepGEMM's MLOPart MPS daemon)
+    would ignore the SIGTERM their parent uses to stop them and startup would
+    hang. A handler is reset to the default disposition by exec.
+    """
+    if sys.platform == "win32":
+        return
+    signal.signal(signal.SIGINT, _noop_stop_signal_handler)
+    signal.signal(signal.SIGTERM, _noop_stop_signal_handler)

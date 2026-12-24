@@ -2187,7 +2187,9 @@ class ModelRunner:
                 # TODO: the timing here is too broad -- it also includes
                 # load_batch time. Move it into the prefill cuda graph runner
                 # to capture only the model.forward part.
-                with device_timer_ctx(self.device_timer, category):
+                with device_timer_ctx(
+                    self.device_timer, category, forward_batch.batch_size
+                ):
                     ret = self.prefill_cuda_graph_runner.execute(
                         forward_batch, **kwargs
                     )

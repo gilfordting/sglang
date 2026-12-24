@@ -53,7 +53,10 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
 )
+from sglang.srt.observability.log_redaction import redact_content, redact_text
+from sglang.srt.observability.http_timing import request_arrival_time
 from sglang.srt.observability.req_time_stats import monotonic_time
+from sglang.srt.observability.request_phases import request_phase_times
 
 if TYPE_CHECKING:
     from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
@@ -70,6 +73,28 @@ STOP_REASON_MAP = {
     "length": "max_tokens",
     "tool_calls": "tool_use",
 }
+
+
+def _anthropic_stop(
+    finish_reason: str,
+    matched_stop: Optional[object],
+    stop_sequences: Optional[list[str]],
+) -> tuple[str, Optional[str]]:
+    """Map an OpenAI finish to Anthropic ``stop_reason`` and ``stop_sequence``.
+
+    A stop that matched one of the request's ``stop_sequences`` reports
+    ``stop_sequence`` with the matched string; EOS and template stops stay
+    ``end_turn``.
+    """
+    if (
+        finish_reason == "stop"
+        and isinstance(matched_stop, str)
+        and stop_sequences
+        and matched_stop in stop_sequences
+    ):
+        return "stop_sequence", matched_stop
+    return STOP_REASON_MAP.get(finish_reason, "end_turn"), None
+
 
 ERROR_TYPE_MAP = {
     400: "invalid_request_error",
@@ -181,6 +206,19 @@ def _scrub_error_message(message: str, status_code: int) -> str:
     return cleaned or "Request failed"
 
 
+def _anthropic_phase_times(raw_request, received_time, handler_entry):
+    """Phase stamps for a /v1/messages request: http, and response write timing.
+
+    The Anthropic-to-OpenAI and internal conversions are not split out, so
+    they count as TTFT other.
+    """
+    phase_times = request_phase_times(raw_request)
+    phase_times["handler_entry"] = handler_entry
+    if received_time != handler_entry:
+        phase_times["http_start"] = received_time
+    return phase_times
+
+
 class AnthropicServing:
     """Handler for Anthropic Messages API requests.
 
@@ -284,6 +322,36 @@ class AnthropicServing:
 
             return "\n".join(search_parts)
 
+        def _text_from_document(document: dict) -> str:
+            # Text documents are inlined. Binary ones (PDF via base64 or URL)
+            # have no text to give the model: say what was omitted rather than
+            # rejecting the whole request.
+            source = document.get("source") or {}
+            source_type = source.get("type")
+            body = None
+            if source_type == "text":
+                body = source.get("data") or ""
+            elif source_type == "content":
+                content = source.get("content")
+                if isinstance(content, str):
+                    body = content
+                elif isinstance(content, list):
+                    body = "\n".join(
+                        part.get("text", "")
+                        for part in content
+                        if isinstance(part, dict) and part.get("type") == "text"
+                    )
+            header = [f"Document: {document['title']}"] if document.get("title") else []
+            if document.get("context"):
+                header.append(f"Context: {document['context']}")
+            if body is None:
+                media_type = source.get("media_type") or source_type or "unknown"
+                body = (
+                    f"[{media_type} document omitted: this server cannot read "
+                    "its contents]"
+                )
+            return "\n".join(header + [body])
+
         def _convert_tool_result_content(
             content: Any,
         ) -> tuple[list[Union[str, list[dict]]], str]:
@@ -322,6 +390,12 @@ class AnthropicServing:
                             tool_content_parts.append(
                                 {"type": "tool_reference", "name": ref_name}
                             )
+                    elif item_type == "document":
+                        document_text = _text_from_document(item)
+                        tool_text_parts.append(document_text)
+                        tool_content_parts.append(
+                            {"type": "text", "text": document_text}
+                        )
                     elif item_type == "search_result":
                         search_text = _text_from_search_result(item)
                         if search_text:
@@ -487,6 +561,16 @@ class AnthropicServing:
                     if search_text:
                         content_parts.append({"type": "text", "text": search_text})
 
+                elif block.type == "document":
+                    content_parts.append(
+                        {
+                            "type": "text",
+                            "text": _text_from_document(
+                                block.model_dump(exclude_none=True)
+                            ),
+                        }
+                    )
+
                 elif block.type == "tool_use":
                     tool_call = {
                         "id": block.id or f"call_{uuid.uuid4().hex}",
@@ -637,7 +721,7 @@ class AnthropicServing:
         if anthropic_request.betas:
             logger.info(
                 "Anthropic request opted into betas %s — no-op locally",
-                anthropic_request.betas,
+                redact_content(anthropic_request.betas),
             )
 
         # Convert tools. Deferred tools stay in the list with defer_loading=True;
@@ -734,8 +818,10 @@ class AnthropicServing:
         """Handle non-streaming Anthropic request by delegating to OpenAI handler."""
         # ``monotonic_time`` is ``time.perf_counter`` under the hood; the
         # downstream stats layer subtracts other ``perf_counter`` samples
-        # from this, so they must come from the same clock.
-        received_time = monotonic_time()
+        # from this, so they must come from the same clock. Start at HTTP
+        # arrival when stamped, so TTFT includes body read and validation.
+        handler_entry = monotonic_time()
+        received_time = request_arrival_time(raw_request) or handler_entry
 
         # Validate
         error_msg = self.openai_serving_chat._validate_request(chat_request)
@@ -754,6 +840,9 @@ class AnthropicServing:
                 )
             )
             adapted_request.received_time = received_time
+            adapted_request.phase_times = _anthropic_phase_times(
+                raw_request, received_time, handler_entry
+            )
 
             # Get response from OpenAI handler
             response = await self.openai_serving_chat._chat_completion_response(
@@ -769,7 +858,9 @@ class AnthropicServing:
             )
         except HTTPException as e:
             logger.warning(
-                "Non-streaming request rejected: %s %s", e.status_code, e.detail
+                "Non-streaming request rejected: %s %s",
+                e.status_code,
+                redact_text(e.detail),
             )
             return self._error_response(
                 status_code=e.status_code,
@@ -791,7 +882,9 @@ class AnthropicServing:
             return self._convert_openai_error_response(response)
 
         # Convert to Anthropic response
-        anthropic_response = self._convert_response(response)
+        anthropic_response = self._convert_response(
+            response, anthropic_request.stop_sequences
+        )
         return JSONResponse(content=anthropic_response.model_dump(exclude_none=True))
 
     async def _handle_streaming(
@@ -801,7 +894,8 @@ class AnthropicServing:
         raw_request: Request,
     ) -> Union[StreamingResponse, JSONResponse]:
         """Handle streaming Anthropic request."""
-        received_time = monotonic_time()
+        handler_entry = monotonic_time()
+        received_time = request_arrival_time(raw_request) or handler_entry
 
         # Validate
         error_msg = self.openai_serving_chat._validate_request(chat_request)
@@ -819,6 +913,9 @@ class AnthropicServing:
                 )
             )
             adapted_request.received_time = received_time
+            adapted_request.phase_times = _anthropic_phase_times(
+                raw_request, received_time, handler_entry
+            )
         except asyncio.CancelledError:
             raise
         except ValueError as e:
@@ -866,6 +963,7 @@ class AnthropicServing:
         content_block_type: Optional[str] = None
         captured_thinking_signature: str = ""
         finish_reason: Optional[str] = None
+        matched_stop: Optional[object] = None
         final_usage: Optional[AnthropicUsage] = None
         message_started = False
         had_content_delta = False
@@ -1086,10 +1184,14 @@ class AnthropicServing:
                         "Unmapped streaming finish_reason %r; defaulting to end_turn",
                         effective_finish,
                     )
-                stop_reason = STOP_REASON_MAP.get(effective_finish, "end_turn")
+                stop_reason, stop_sequence = _anthropic_stop(
+                    effective_finish, matched_stop, anthropic_request.stop_sequences
+                )
                 yield _emit(
                     MessageDeltaEvent(
-                        delta=AnthropicMessageEndDelta(stop_reason=stop_reason),
+                        delta=AnthropicMessageEndDelta(
+                            stop_reason=stop_reason, stop_sequence=stop_sequence
+                        ),
                         usage=final_usage or AnthropicUsage(output_tokens=0),
                     )
                 )
@@ -1113,7 +1215,7 @@ class AnthropicServing:
                     logger.warning(
                         "Forwarding upstream stream error (%s): %s",
                         error_type,
-                        error_message,
+                        redact_text(error_message),
                     )
                     for frame in _flush_on_error(error_type, error_message):
                         yield frame
@@ -1122,7 +1224,7 @@ class AnthropicServing:
                 logger.warning(
                     "Failed to parse Anthropic stream chunk (%s): %s",
                     type(e).__name__,
-                    data_str[:200],
+                    redact_text(data_str[:200]),
                 )
                 for frame in _flush_on_error("api_error", "Stream processing error"):
                     yield frame
@@ -1152,6 +1254,7 @@ class AnthropicServing:
             # one-token reply. Fall through to the delta handlers below.
             if choice.finish_reason is not None:
                 finish_reason = choice.finish_reason
+                matched_stop = getattr(choice, "matched_stop", None)
 
             delta = choice.delta
 
@@ -1239,8 +1342,8 @@ class AnthropicServing:
                         if content_block_type != "tool_use":
                             logger.warning(
                                 "Dropping tool_call argument delta with no "
-                                "open tool_use block: %r",
-                                (tc_func.arguments or "")[:100],
+                                "open tool_use block: %s",
+                                redact_content(tc_func.arguments[:100]),
                             )
                             continue
                         yield _emit(
@@ -1270,7 +1373,9 @@ class AnthropicServing:
                 had_content_delta = True
 
     def _convert_response(
-        self, response: ChatCompletionResponse
+        self,
+        response: ChatCompletionResponse,
+        stop_sequences: Optional[list[str]] = None,
     ) -> AnthropicMessagesResponse:
         """Convert an OpenAI ChatCompletionResponse to an Anthropic Messages response."""
         if not response.choices:
@@ -1305,10 +1410,10 @@ class AnthropicServing:
                     # tool call is never indistinguishable from a real
                     # one when something downstream goes wrong.
                     logger.warning(
-                        "Tool %r emitted invalid JSON arguments: %r — "
+                        "Tool %s emitted invalid JSON arguments: %s — "
                         "defaulting to empty input",
-                        tool_call.function.name,
-                        (raw_args or "")[:200],
+                        redact_content(tool_call.function.name),
+                        redact_content((raw_args or "")[:200]),
                     )
                     tool_input = {}
 
@@ -1327,7 +1432,9 @@ class AnthropicServing:
                 "Unmapped OpenAI finish_reason %r; defaulting to end_turn",
                 finish_reason,
             )
-        stop_reason = STOP_REASON_MAP.get(finish_reason, "end_turn")
+        stop_reason, stop_sequence = _anthropic_stop(
+            finish_reason, choice.matched_stop, stop_sequences
+        )
 
         # Anthropic requires ``content`` to contain at least one block.
         # Empty string completions (max_tokens=1 stop, content filter, etc.)
@@ -1340,6 +1447,7 @@ class AnthropicServing:
             content=content,
             model=response.model,
             stop_reason=stop_reason,
+            stop_sequence=stop_sequence,
             usage=_anthropic_usage_from_openai(
                 response.usage,
                 include_input=True,
@@ -1416,7 +1524,7 @@ class AnthropicServing:
                 "Anthropic error response %s (exception=%s): %s",
                 error_type,
                 exception_name,
-                message,
+                redact_text(message),
             )
         error_resp = AnthropicErrorResponse(
             error=AnthropicError(type=error_type, message=message)

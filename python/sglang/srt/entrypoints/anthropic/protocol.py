@@ -99,6 +99,18 @@ class SearchResultBlock(BaseModel):
     content: Optional[list[dict[str, Any]]] = None
 
 
+class DocumentBlock(BaseModel):
+    """A document (PDF, plain text, or nested content), e.g. what Claude Code's
+    Read tool returns for a PDF inside a ``tool_result``."""
+
+    type: Literal["document"] = "document"
+    # {"type": "base64" | "text" | "url" | "content", "media_type", "data", ...}
+    source: Optional[dict[str, Any]] = None
+    title: Optional[str] = None
+    context: Optional[str] = None
+    citations: Optional[dict[str, Any]] = None
+
+
 class ThinkingBlock(BaseModel):
     type: Literal["thinking"] = "thinking"
     thinking: str
@@ -118,6 +130,7 @@ AnthropicContentBlock = Annotated[
         ToolResultBlock,
         ToolReferenceBlock,
         SearchResultBlock,
+        DocumentBlock,
         ThinkingBlock,
         RedactedThinkingBlock,
     ],

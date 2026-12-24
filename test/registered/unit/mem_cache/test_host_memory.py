@@ -255,16 +255,76 @@ class TestHostMemory(unittest.TestCase):
                             self.available(allow_cgroup_fallback=True), 5000
                         )
 
-    def test_missing_counters_for_known_limit_requires_explicit_sizing(self):
-        for name in ("memory.current", "memory.stat"):
-            with self.subTest(name=name):
-                self.configure()
-                self.memory("task/engine", 100, 1000)
+    def test_missing_usage_for_known_limit_requires_explicit_sizing(self):
+        for v1 in (False, True):
+            with self.subTest(v1=v1):
+                self.configure(v1=v1)
+                self.memory("task/engine", 100, 1000, v1=v1)
+                name = "memory.usage_in_bytes" if v1 else "memory.current"
                 (self.mount / "task/engine" / name).unlink()
                 with self.assertRaisesRegex(RuntimeError, "set --hicache-size"):
                     self.available()
                 with self.assertLogs(host_memory.logger, level="WARNING"):
                     self.assertEqual(self.available(allow_cgroup_fallback=True), 5000)
+
+    def test_missing_stat_preserves_container_and_ancestor_bounds(self):
+        for v1 in (False, True):
+            with self.subTest(v1=v1):
+                self.configure(v1=v1)
+                self.memory("task", 850, 900, v1=v1)
+                self.memory("task/engine", 700, 1000, high=800, v1=v1)
+                for directory in ("task", "task/engine"):
+                    (self.mount / directory / "memory.stat").unlink()
+                self.assertEqual(self.available(), 50)
+                self.assertEqual(self.available(allow_cgroup_fallback=True), 50)
+
+    def test_invalid_stat_grants_no_reclaim_credit(self):
+        for v1 in (False, True):
+            prefix = "total_" if v1 else ""
+            for invalid in (
+                "",
+                f"{prefix}active_file 500\n",  # missing the other reclaim counter
+                f"{prefix}active_file 500\n{prefix}inactive_file nope\n",
+                f"{prefix}active_file 500 extra\n{prefix}inactive_file 100\n",
+                f"{prefix}active_file 500\n{prefix}inactive_file -1\n",
+            ):
+                with self.subTest(v1=v1, invalid=invalid):
+                    self.configure(v1=v1)
+                    self.memory("task/engine", 900, 1000, v1=v1)
+                    (self.mount / "task/engine/memory.stat").write_text(invalid)
+                    self.assertEqual(self.available(), 100)
+
+    def test_unreadable_stat_keeps_known_limit(self):
+        read_text = Path.read_text
+        for v1 in (False, True):
+            with self.subTest(v1=v1):
+                self.configure(v1=v1)
+                self.memory("task/engine", 900, 1000, v1=v1)
+
+                def read(path, *args, **kwargs):
+                    if path.name == "memory.stat":
+                        raise PermissionError("runtime hides reclaim counters")
+                    return read_text(path, *args, **kwargs)
+
+                with patch.object(Path, "read_text", read):
+                    self.assertEqual(self.available(), 100)
+
+    def test_unreadable_usage_still_requires_explicit_sizing(self):
+        read_text = Path.read_text
+        for v1 in (False, True):
+            with self.subTest(v1=v1):
+                self.configure(v1=v1)
+                self.memory("task/engine", 900, 1000, v1=v1)
+                usage_name = "memory.usage_in_bytes" if v1 else "memory.current"
+
+                def read(path, *args, **kwargs):
+                    if path.name == usage_name:
+                        raise PermissionError("usage unavailable")
+                    return read_text(path, *args, **kwargs)
+
+                with patch.object(Path, "read_text", read):
+                    with self.assertRaisesRegex(RuntimeError, "set --hicache-size"):
+                        self.available()
 
     def test_hugetlb_v1_limits(self):
         self.configure(v1=True, controller="hugetlb")

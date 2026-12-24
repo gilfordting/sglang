@@ -53,6 +53,11 @@ LOGIT_BIAS_ABS_MAX = 1e30
 MAX_STOP_COUNT = 32
 MAX_STOP_REGEX_LEN = 256
 MAX_STOP_REGEX_COUNT = 32
+# Positive logits of already generated tokens are divided by the repetition
+# penalty before the temperature; below 1e-6 that division can overflow the
+# float32 logits (1e-45 turns every positive logit into inf), the request's
+# probabilities become NaN, and sampling from them raises inside the scheduler.
+REPETITION_PENALTY_MIN = 1e-6
 
 logger = logging.getLogger(__name__)
 
@@ -291,10 +296,10 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
             raise ValueError(
                 f"presence_penalty must be in [-2, 2], got {self.presence_penalty}."
             )
-        if not 0.0 < self.repetition_penalty <= 2.0:
+        if not REPETITION_PENALTY_MIN <= self.repetition_penalty <= 2.0:
             raise ValueError(
-                "repetition_penalty must be in (0, 2] (1.0 = no penalty), "
-                f"got {self.repetition_penalty}."
+                f"repetition_penalty must be in [{REPETITION_PENALTY_MIN:g}, 2] "
+                f"(1.0 = no penalty), got {self.repetition_penalty}."
             )
         if not 0 <= self.min_new_tokens:
             raise ValueError(

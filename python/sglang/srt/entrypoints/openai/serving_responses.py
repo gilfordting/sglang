@@ -42,6 +42,7 @@ from openai.types.responses.response_reasoning_summary_part_added_event import (
 from openai.types.responses.response_reasoning_summary_part_done_event import (
     Part as ResponseReasoningSummaryDonePart,
 )
+from openai_harmony import DeveloperContent
 from openai_harmony import Message as OpenAIMessage
 from pydantic import TypeAdapter
 
@@ -61,6 +62,7 @@ from sglang.srt.entrypoints.harmony_utils import (
     parse_response_input,
     render_for_completion,
 )
+from sglang.srt.entrypoints.openai.client_error_log import log_client_error
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageParam,
     ChatCompletionRequest,
@@ -68,10 +70,12 @@ from sglang.srt.entrypoints.openai.protocol import (
     MessageProcessingResult,
     PromptTokenUsageInfo,
     RequestResponseMetadata,
+    ResponseAdditionalTools,
     ResponseOutputMessage,
     ResponsesLifecycleEvent,
     ResponsesRequest,
     ResponsesResponse,
+    ResponseTool,
     Tool,
     UsageInfo,
 )
@@ -84,10 +88,12 @@ from sglang.srt.entrypoints.openai.responses_adapters import (
     decode_reasoning_state,
     encode_custom_tool_input,
     encode_reasoning_state,
+    expand_tool_namespaces,
     label_developer_content,
     namespace_function_names,
     namespace_functions,
     response_tool_name,
+    tool_call_identity,
 )
 from sglang.srt.entrypoints.openai.responses_tools.beam import (
     BeamToolAdapter,
@@ -96,6 +102,7 @@ from sglang.srt.entrypoints.openai.responses_tools.beam import (
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
     _incomplete_tool_call_indices,
+    first_valid_tool_calls,
 )
 from sglang.srt.entrypoints.openai.tool_server import MCPToolServer, ToolServer
 from sglang.srt.entrypoints.openai.utils import to_openai_style_logprobs
@@ -177,6 +184,10 @@ def _should_emit_normal_text_as_message(
 _RESPONSE_OUTPUT = TypeAdapter(ResponsesResponse.model_fields["output"].annotation)
 
 
+# Private key on tool messages built from Responses items, removed before rendering.
+_RESPONSES_TOOL_NAME = "_responses_tool_name"
+
+
 class OpenAIServingResponses(OpenAIServingChat):
     """Handler for /v1/responses requests"""
 
@@ -256,7 +267,11 @@ class OpenAIServingResponses(OpenAIServingChat):
             "param": param,
             "code": status_code,
         }
-        return ORJSONResponse(content={"error": nested_error}, status_code=status_code)
+        response = ORJSONResponse(
+            content={"error": nested_error}, status_code=status_code
+        )
+        log_client_error(response, err_type, message)
+        return response
 
     def create_streaming_error_response(
         self,
@@ -295,23 +310,13 @@ class OpenAIServingResponses(OpenAIServingChat):
         return names
 
     def _validate_model(self, model: Optional[str]) -> Optional[ORJSONResponse]:
-        """Reject an unknown ``model``, as the Responses API does.
+        """Accept any ``model``, as /v1/chat/completions does.
 
-        ``None`` means "whatever is loaded". A LoRA adapter may be addressed
-        either by name or through the ``base-model:adapter`` form.
+        Clients of a shared endpoint send their own model names, and chat
+        completions serves them all; rejecting them here only on /v1/responses
+        404'd those clients. Replies echo the requested name.
         """
-        if model is None:
-            return None
-        base_model, _ = self._parse_model_parameter(model)
-        known = self._known_model_names()
-        if model in known or base_model in known:
-            return None
-        return self.create_error_response(
-            message=f"The model '{model}' does not exist",
-            err_type="invalid_request_error",
-            status_code=HTTPStatus.NOT_FOUND,
-            param="model",
-        )
+        return None
 
     async def create_responses(
         self,
@@ -349,12 +354,43 @@ class OpenAIServingResponses(OpenAIServingChat):
         if model_error is not None:
             return model_error
 
+        # Handle the previous response ID
+        prev_response_id = request.previous_response_id
+        if prev_response_id is not None:
+            if not prev_response_id.startswith("resp_"):
+                return self._make_invalid_id_error(prev_response_id)
+            async with self.response_store_lock:
+                prev_response = self.response_store.get(prev_response_id)
+            if prev_response is None:
+                return self._make_not_found_error(prev_response_id)
+        else:
+            prev_response = None
+
+        response_tools = self._effective_response_tools(request)
+        if self.use_harmony and any(
+            tool.type == "namespace" for tool in response_tools
+        ):
+            return self.create_error_response(
+                "Namespace tools are not supported with Harmony", param="tools"
+            )
+        names = [
+            tool.name
+            for tool in expand_tool_namespaces(response_tools)
+            if tool.type in ("function", "custom")
+        ]
+        if len(names) != len(set(names)):
+            return self.create_error_response(
+                "Tool names must be unique across tools and additional_tools.",
+                param="tools",
+            )
+
         # FIXME: If the engine is dead, raise an error
         # This is required for the streaming case
 
         # ``tool_choice="required"`` needs a tool the parser can actually force.
         if request.tool_choice == "required" and not any(
-            tool.type in ("function", "custom") for tool in (request.tools or [])
+            tool.type in ("function", "custom")
+            for tool in expand_tool_namespaces(response_tools)
         ):
             return self.create_error_response(
                 'tool_choice="required" requires at least one tool with '
@@ -364,11 +400,12 @@ class OpenAIServingResponses(OpenAIServingChat):
 
         tool_choice = request.effective_tool_choice()
         if isinstance(tool_choice, dict) and not any(
-            tool.type in ("function", "custom") and tool.name == tool_choice["name"]
-            for tool in request.tools or []
+            tool.type in ("function", "custom")
+            and tool.name == self._qualified_tool_choice_name(tool_choice)
+            for tool in expand_tool_namespaces(response_tools)
         ):
             return self.create_error_response(
-                f"Tool {tool_choice['name']!r} is not declared in tools",
+                f"Tool {self._qualified_tool_choice_name(tool_choice)!r} is not declared in tools",
                 param="tool_choice",
             )
 
@@ -414,18 +451,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "with prefill-decode disaggregation",
                 param="tools",
             )
-
-        # Handle the previous response ID
-        prev_response_id = request.previous_response_id
-        if prev_response_id is not None:
-            if not prev_response_id.startswith("resp_"):
-                return self._make_invalid_id_error(prev_response_id)
-            async with self.response_store_lock:
-                prev_response = self.response_store.get(prev_response_id)
-            if prev_response is None:
-                return self._make_not_found_error(prev_response_id)
-        else:
-            prev_response = None
 
         try:
             model_name = request.model
@@ -742,7 +767,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             request, prev_response, tool_adapter=tool_adapter
         )
 
-        chat_tools = self._response_tools_to_chat_tools(request)
+        chat_tools = self._response_tools_to_chat_tools(request, tools=request.tools)
         chat_request = ChatCompletionRequest(
             model=request.model,
             messages=messages,
@@ -750,7 +775,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             tools=chat_tools or None,
             tool_choice=(
                 self._chat_tool_choice(request.effective_tool_choice())
-                if chat_tools
+                if chat_tools or any(message.get("tools") for message in messages)
                 else "none"
             ),
             parallel_tool_calls=(
@@ -769,7 +794,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             raise _MediaInputValidationError(media_error)
 
         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
-        processed_messages = self._process_messages(
+        # Rendering can build and check tool grammars; keep it off the event loop.
+        processed_messages = await asyncio.to_thread(
+            self._process_messages,
             chat_request,
             is_multimodal,
             output_constrained=request.has_json_schema_constraint(),
@@ -1158,6 +1185,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                     require_reasoning=require_reasoning,
                 )
             )
+        if request.parallel_tool_calls is False:
+            calls = calls[:1]
         return self._output_items(
             request,
             reasoning_content,
@@ -1274,15 +1303,17 @@ class OpenAIServingResponses(OpenAIServingChat):
                 type="message",
             )
             output_items.append(message)
-        custom_names = custom_tool_names(request.tools)
-        tool_names = request._tool_state.names
+        custom_names = custom_tool_names(self._effective_response_tools(request))
+        tool_names = {**self._response_tool_names(request), **request._tool_state.names}
         if self.tool_call_parser == "muse":
-            tool_names = {
-                call_name: {"namespace": namespace, "name": name}
-                for call_name, (namespace, name) in namespace_function_names(
-                    request.tools
-                ).items()
-            }
+            tool_names.update(
+                {
+                    call_name: {"namespace": namespace, "name": name}
+                    for call_name, (namespace, name) in namespace_function_names(
+                        request.tools
+                    ).items()
+                }
+            )
         for call in calls:
             item = self._make_tool_call_item(
                 call.name, call.parameters, custom_names, tool_names
@@ -1379,36 +1410,31 @@ class OpenAIServingResponses(OpenAIServingChat):
         return not self._tool_parser_owns_format(probe)
 
     @staticmethod
-    def _chat_tool_choice(tool_choice: Any) -> Any:
+    def _qualified_tool_choice_name(choice: dict) -> str:
+        name = choice["name"]
+        return f"{choice['namespace']}.{name}" if choice.get("namespace") else name
+
+    @classmethod
+    def _chat_tool_choice(cls, tool_choice: Any) -> Any:
         """Nest an ``effective_tool_choice()`` result the way chat expects:
         ``{"type":"function","name":X}`` -> ``{...,"function":{"name":X}}``."""
         if not isinstance(tool_choice, dict):
             return tool_choice
-        return {"type": "function", "function": {"name": tool_choice["name"]}}
+        return {
+            "type": "function",
+            "function": {"name": cls._qualified_tool_choice_name(tool_choice)},
+        }
 
-    def _response_tools_to_chat_tools(self, request: ResponsesRequest) -> list[Tool]:
+    def _response_tools_to_chat_tools(
+        self, request: ResponsesRequest, *, tools: Optional[list[ResponseTool]] = None
+    ) -> list[Tool]:
         # ``function`` and ``custom`` tools flow to chat; built-ins go through
         # harmony. A custom tool is shimmed into a single-string function tool.
         chat_tools = []
         is_muse = self.tool_call_parser == "muse"
-        for tool in request.tools:
-            if is_muse and tool.type == "namespace" and tool.name:
-                # Members are called as ``<namespace>.<function>``; register those
-                # names so the tool-call parser accepts the calls.
-                for member in namespace_functions(tool):
-                    chat_tools.append(
-                        Tool(
-                            type="function",
-                            function=Function(
-                                name=f"{tool.name}.{member['name']}",
-                                description=member.get("description"),
-                                parameters=member.get("parameters"),
-                                strict=bool(member.get("strict", False)),
-                                defer_loading=member.get("defer_loading"),
-                            ),
-                        )
-                    )
-                continue
+        for tool in expand_tool_namespaces(
+            self._effective_response_tools(request) if tools is None else tools
+        ):
             if tool.type == "function":
                 description, parameters = tool.description, tool.parameters
             elif tool.type == "custom" and tool.name:
@@ -1468,6 +1494,36 @@ class OpenAIServingResponses(OpenAIServingChat):
                     function["defer_loading"] = tool.defer_loading
                 template_tools.append({"type": "function", "function": function})
         return template_tools
+
+    def _effective_response_tools(
+        self, request: ResponsesRequest
+    ) -> list[ResponseTool]:
+        tools = list(request.tools)
+        for item in self._response_input_history(request):
+            if isinstance(item, dict) and item.get("type") == "additional_tools":
+                tools.extend(ResponseAdditionalTools.model_validate(item).tools)
+            elif isinstance(item, OpenAIMessage):
+                for content in item.content:
+                    if isinstance(content, DeveloperContent):
+                        functions = (content.tools or {}).get("functions")
+                        if functions is not None:
+                            tools.extend(
+                                ResponseTool(type="function", **tool.model_dump())
+                                for tool in functions.tools
+                            )
+        return tools
+
+    def _response_tool_names(
+        self, request: ResponsesRequest
+    ) -> dict[str, dict[str, str]]:
+        tools = self._effective_response_tools(request)
+        return {
+            **{
+                tool.name: tool_call_identity(tool.name, tools)
+                for tool in expand_tool_namespaces(tools)
+            },
+            **request._tool_state.names,
+        }
 
     @staticmethod
     def _normalize_response_content_part_for_chat(content_part: Any) -> Any:
@@ -1540,13 +1596,53 @@ class OpenAIServingResponses(OpenAIServingChat):
 
     @classmethod
     def _normalize_response_message_for_chat(
-        cls, message: Any, *, tool_call_parser: Optional[str] = None
+        cls,
+        message: Any,
+        *,
+        tool_call_parser: Optional[str] = None,
+        chat_encoding_spec: Optional[str] = None,
     ) -> Any:
         """Convert one Responses-API input item to a chat-completions message."""
         if hasattr(message, "model_dump"):
             message = message.model_dump(exclude_none=True)
         if not isinstance(message, dict):
             return message
+
+        if message.get("type") == "additional_tools":
+            item = ResponseAdditionalTools.model_validate(message)
+            tools = []
+            for tool in expand_tool_namespaces(item.tools):
+                custom = tool.type == "custom"
+                tools.append(
+                    Tool(
+                        function=Function(
+                            name=tool.name,
+                            description=custom_tool_description(
+                                tool.description, tool.format
+                            )
+                            if custom
+                            else tool.description,
+                            parameters=custom_tool_parameters()
+                            if custom
+                            else tool.parameters,
+                            strict=tool.strict,
+                            defer_loading=tool.defer_loading,
+                        )
+                    ).model_dump(exclude_none=True)
+                )
+            return {
+                "role": "system",
+                "content": ""
+                if chat_encoding_spec in ("kimi_k3", "dsv41", "dsv4", "dsv32")
+                else label_developer_content("Additional tools:\n" + json.dumps(tools)),
+                "tools": tools,
+            }
+        if (
+            message.get("type") in ("function_call", "custom_tool_call")
+            and message.get("namespace")
+            and tool_call_parser != "muse"
+        ):
+            message = {**message, "name": f"{message['namespace']}.{message['name']}"}
 
         # Most chat templates only recognize system/user/assistant/tool; collapse
         # ``developer`` to ``system`` at the boundary, labelled so the instruction
@@ -1559,6 +1655,38 @@ class OpenAIServingResponses(OpenAIServingChat):
             }
 
         msg_type = message.get("type")
+        if msg_type == "agent_message":
+            import re
+
+            texts: list[str] = []
+            for part in message.get("content") or []:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "input_text":
+                    text = part.get("text") or ""
+                elif part.get("type") == "encrypted_content":
+                    text = part.get("encrypted_content") or ""
+                    # Codex can put plaintext in this field; real ciphertext
+                    # cannot be decrypted by this provider. Match K3's heuristic.
+                    if len(text) > 256 and re.fullmatch(r"[A-Za-z0-9+/=_\-]+", text):
+                        text = "[encrypted agent message content unavailable]"
+                else:
+                    continue
+                if text:
+                    texts.append(text)
+            if not texts:
+                return None
+            author = message.get("author") or (message.get("agent") or {}).get(
+                "agent_name"
+            )
+            recipient = message.get("recipient")
+            header = "[agent message"
+            if author:
+                header += f" from {author}"
+            if recipient:
+                header += f" to {recipient}"
+            header += "]"
+            return {"role": "user", "content": header + "\n" + "\n".join(texts)}
         if msg_type == "function_call":
             # Coerce ``arguments`` to a valid JSON-object string so the chat
             # template's unconditional ``orjson.loads`` survives truncated or
@@ -1580,6 +1708,11 @@ class OpenAIServingResponses(OpenAIServingChat):
                 name = f"{message['namespace']}.{name}"
             return cls._chat_tool_call_message(message, name, raw)
         if msg_type == "custom_tool_call":
+            if tool_call_parser == "muse" and message.get("namespace"):
+                message = {
+                    **message,
+                    "name": f"{message['namespace']}.{message['name']}",
+                }
             # Replay through the same single-string shim the tool was offered as.
             return cls._chat_tool_call_message(
                 message,
@@ -1587,11 +1720,15 @@ class OpenAIServingResponses(OpenAIServingChat):
                 encode_custom_tool_input(message.get("input") or ""),
             )
         if msg_type in ("function_call_output", "custom_tool_call_output"):
-            return {
+            tool_message = {
                 "role": "tool",
                 "tool_call_id": message.get("call_id"),
                 "content": cls._flatten_tool_output(message.get("output", "")),
             }
+            if not message.get("call_id"):
+                # Read and removed by _fill_missing_tool_call_ids.
+                tool_message[_RESPONSES_TOOL_NAME] = message.get("name")
+            return tool_message
         # Reasoning items render as {role: assistant, reasoning_content};
         # empty ones drop instead of injecting an empty assistant block.
         if msg_type == "reasoning":
@@ -1708,6 +1845,61 @@ class OpenAIServingResponses(OpenAIServingChat):
             merged.append(msg)
         return merged
 
+    @staticmethod
+    def _fill_missing_tool_call_ids(messages: list) -> list:
+        """Codex replays function_call_output items without call_id (omitted,
+        null or empty), which OpenAI's Responses API accepts. Each such output
+        answers the oldest assistant tool call that no tool message answers by
+        id and no earlier one answered. One with no call to answer becomes a
+        user message carrying the output, since some chat encoders (DeepSeek's)
+        only take tool results that follow a tool call; it goes after the tool
+        turn it falls in. Any other tool_call_id is kept, so an invalid one is
+        still rejected."""
+
+        def missing(value: Any) -> bool:
+            return value is None or value == ""
+
+        def is_tool(m: Any) -> bool:
+            return isinstance(m, dict) and m.get("role") == "tool"
+
+        answered = {
+            m.get("tool_call_id")
+            for m in messages
+            if is_tool(m) and not missing(m.get("tool_call_id"))
+        }
+        pending: list[str] = []
+        filled = []
+        # Fallback user messages wait for the tool turn they fall in to end, so
+        # a call's results stay right after it.
+        deferred: list[dict] = []
+        for m in messages:
+            if not is_tool(m) and deferred:
+                filled.extend(deferred)
+                deferred = []
+            if isinstance(m, dict) and m.get("role") == "assistant":
+                for call in m.get("tool_calls") or []:
+                    call_id = call.get("id") if isinstance(call, dict) else None
+                    if isinstance(call_id, str) and call_id and call_id not in answered:
+                        pending.append(call_id)
+            elif is_tool(m):
+                m = dict(m)
+                name = m.pop(_RESPONSES_TOOL_NAME, None)
+                if missing(m.get("tool_call_id")):
+                    if pending:
+                        m["tool_call_id"] = pending.pop(0)
+                    else:
+                        label = f"Output of the {name} tool" if name else "Tool output"
+                        deferred.append(
+                            {
+                                "role": "user",
+                                "content": f"{label}:\n{m.get('content') or ''}",
+                            }
+                        )
+                        continue
+            filled.append(m)
+        filled.extend(deferred)
+        return filled
+
     def _response_input_history(self, request: ResponsesRequest) -> list:
         history = (
             list(self.msg_store[request.previous_response_id])
@@ -1740,15 +1932,23 @@ class OpenAIServingResponses(OpenAIServingChat):
             if tool_adapter is not None:
                 input_item = tool_adapter.input_item(input_item)
             normalized = self._normalize_response_message_for_chat(
-                input_item, tool_call_parser=self.tool_call_parser
+                input_item,
+                tool_call_parser=self.tool_call_parser,
+                chat_encoding_spec=self.chat_encoding_spec,
             )
             if normalized is not None:
                 messages.append(normalized)
+        messages = self._fill_missing_tool_call_ids(messages)
 
         # One Responses-API assistant turn maps to multiple input items
         # (message + function_call(s)); collapse them into one chat message
         # so chat templates render a single assistant block per turn.
         messages = self._merge_consecutive_assistant_messages(messages)
+
+        if any("tools" in message for message in messages):
+            if request.tools and "tools" in messages[0]:
+                messages.insert(0, {"role": "system", "content": ""})
+            return messages
 
         # Preserve the history prefix when a later instruction is appended.
         if self.supports_inline_system:
@@ -2287,7 +2487,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
 
         chat_tools = self._response_tools_to_chat_tools(request)
-        custom_names = custom_tool_names(request.tools)
+        custom_names = custom_tool_names(self._effective_response_tools(request))
+        response_names = self._response_tool_names(request)
         namespace_names = (
             namespace_function_names(request.tools)
             if self.tool_call_parser == "muse"
@@ -2357,6 +2558,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             "text": "",
         }
         tool_call_states: dict[int, dict[str, Any]] = {}
+        # parallel_tool_calls=false: tool_index of the one call streamed.
+        first_valid_index = None
         # Items closed during the stream, in wire order. Feeds the final
         # ``response.completed`` snapshot and the stored response.
         emitted_items: list = []
@@ -2532,8 +2735,11 @@ class OpenAIServingResponses(OpenAIServingChat):
             message_state["open"] = False
             return events
 
-        def _namespace_field(state: dict) -> dict:
-            return {"namespace": state["namespace"]} if state["namespace"] else {}
+        def _stream_tool_name(state: dict) -> dict:
+            name = state["name"]
+            if state["namespace"]:
+                name = f"{state['namespace']}.{name}"
+            return response_tool_name(name, response_names)
 
         def _close_tool_call_state(tool_index: int):
             state = tool_call_states.get(tool_index)
@@ -2565,7 +2771,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     type="custom_tool_call",
                     id=state["item_id"],
                     call_id=state["call_id"],
-                    **response_tool_name(state["name"], request._tool_state.names),
+                    **_stream_tool_name(state),
                     input=payload,
                 )
                 events.append(
@@ -2588,11 +2794,10 @@ class OpenAIServingResponses(OpenAIServingChat):
                 completed_item = ResponseFunctionToolCall(
                     arguments=arguments,
                     call_id=state["call_id"],
-                    **response_tool_name(state["name"], request._tool_state.names),
+                    **_stream_tool_name(state),
                     type="function_call",
                     id=state["item_id"],
                     status=item_status,
-                    **_namespace_field(state),
                 )
                 events.append(
                     _send_event(
@@ -2602,9 +2807,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                             item_id=state["item_id"],
                             output_index=state["output_index"],
                             arguments=arguments,
-                            **response_tool_name(
-                                state["name"], request._tool_state.names
-                            ),
+                            **_stream_tool_name(state),
                         )
                     )
                 )
@@ -2783,6 +2986,16 @@ class OpenAIServingResponses(OpenAIServingChat):
                         segments.append(tool_parser.parse_stream_end())
                 else:
                     segments = [(delta, [])]
+                if request.parallel_tool_calls is False:
+                    kept_segments = []
+                    for text, calls in segments:
+                        calls, first_valid_index = first_valid_tool_calls(
+                            calls,
+                            first_valid_index,
+                            {tool.function.name for tool in chat_tools},
+                        )
+                        kept_segments.append((text, calls))
+                    segments = kept_segments
 
                 def _emit_tool_calls(calls):
                     nonlocal current_output_index
@@ -2837,22 +3050,17 @@ class OpenAIServingResponses(OpenAIServingChat):
                                     type="custom_tool_call",
                                     id=state["item_id"],
                                     call_id=state["call_id"],
-                                    **response_tool_name(
-                                        state["name"], request._tool_state.names
-                                    ),
+                                    **_stream_tool_name(state),
                                     input="",
                                 )
                             else:
                                 added_item = ResponseFunctionToolCall(
                                     arguments="",
                                     call_id=state["call_id"],
-                                    **response_tool_name(
-                                        state["name"], request._tool_state.names
-                                    ),
+                                    **_stream_tool_name(state),
                                     type="function_call",
                                     id=state["item_id"],
                                     status="in_progress",
-                                    **_namespace_field(state),
                                 )
                             yield _send_event(
                                 openai_responses_types.ResponseOutputItemAddedEvent(

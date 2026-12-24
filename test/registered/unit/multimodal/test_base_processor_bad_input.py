@@ -166,5 +166,14 @@ class TestPlaceholderMismatchIsClientError(CustomTestCase):
                 )
 
 
+class TestMediaDownloadUserAgent(unittest.TestCase):
+    def test_media_session_sends_a_fixed_user_agent(self):
+        from sglang.srt.multimodal.media_io import get_mm_http_session
+
+        agent = get_mm_http_session().headers["User-Agent"]
+        self.assertEqual(agent, "Mozilla/5.0 (compatible; mm-loader/1.0)")
+        self.assertNotIn("python-requests", agent)
+
+
 if __name__ == "__main__":
     unittest.main()

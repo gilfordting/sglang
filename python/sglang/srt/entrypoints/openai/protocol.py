@@ -41,6 +41,7 @@ from typing import (
 
 import msgspec
 from openai.types.responses import (
+    ResponseCustomToolCall,
     ResponseFunctionToolCall,
     ResponseInputItemParam,
     ResponseOutputItem,
@@ -606,7 +607,7 @@ class ChatCompletionMessageContentTextPart(BaseModel):
 
 class ChatCompletionMessageContentImageURL(BaseModel):
     url: str
-    detail: Optional[Literal["auto", "low", "high"]] = "auto"
+    detail: Optional[Literal["auto", "low", "high", "original"]] = "auto"
     max_dynamic_patch: Optional[int] = None
     min_dynamic_patch: Optional[int] = None
     max_long_side_pixel: Optional[int] = None
@@ -1201,14 +1202,20 @@ class ChatCompletionRequest(PDRoutingFields):
                 values["reasoning_effort"] = _parse_effort(effort, "reasoning effort")
 
             enabled = (
-                r.get("enabled")
-                if r.get("enabled") is not None
-                else r.get("enable", False)
+                r.get("enabled") if r.get("enabled") is not None else r.get("enable")
             )
             if isinstance(enabled, str):
-                enabled = enabled.strip().lower() in {"1", "true", "yes", "y", "on"}
-            if enabled:
-                thinking = True
+                word = enabled.strip().lower()
+                if word in {"1", "true", "yes", "y", "on"}:
+                    enabled = True
+                elif word in {"0", "false", "no", "n", "off"}:
+                    enabled = False
+                else:
+                    # An unrecognised word is no switch either way.
+                    enabled = None
+            # OpenRouter disables reasoning with {"enabled": false}.
+            if enabled is not None:
+                thinking = bool(enabled)
 
         # thinking.effort outranks reasoning.effort and reasoning_effort;
         # chat_template_kwargs still wins, since renderers only fill unset keys.
@@ -1246,8 +1253,11 @@ class ChatCompletionRequest(PDRoutingFields):
     @model_validator(mode="before")
     @classmethod
     def set_json_schema(cls, values):
+        if not isinstance(values, dict):
+            return values
         response_format = values.get("response_format")
-        if not response_format:
+        # Anything but an object fails field validation with a 400.
+        if not response_format or not isinstance(response_format, dict):
             return values
 
         if response_format.get("type") != "json_schema":
@@ -1381,29 +1391,53 @@ class ChatCompletionRequest(PDRoutingFields):
             or sampling_params.get("json_schema")
         )
 
-        if tool_call_constraint and has_existing_constraints:
-            if forces_tool_call:
-                raise ValueError(
-                    "tool_choice 'required' or a named tool cannot be combined with "
-                    "response_format, regex, or ebnf: the tool-call constraint and the "
-                    "output constraint cannot both be honored."
-                )
-            logger.warning("Constrained decoding is not compatible with tool calls.")
-        elif tool_call_constraint:
-            constraint_type, constraint_value = tool_call_constraint
+        def apply_tool_call_constraint(
+            constraint: ToolCallConstraint,
+            params: Dict[str, Any],
+        ) -> None:
+            constraint_type, constraint_value = constraint
             if constraint_type == "structural_tag":
-                sampling_params[constraint_type] = convert_json_schema_to_str(
+                params[constraint_type] = convert_json_schema_to_str(
                     constraint_value.model_dump(by_alias=True)
                 )
             elif constraint_type == "json_schema":
-                sampling_params[constraint_type] = convert_json_schema_to_str(
+                params[constraint_type] = convert_json_schema_to_str(
                     constraint_value  # type: ignore
                 )
             elif constraint_type == "full_assistant_ebnf":
-                sampling_params["ebnf"] = constraint_value
-                sampling_params["ebnf_full_assistant"] = True
+                params["ebnf"] = constraint_value
+                params["ebnf_full_assistant"] = True
             else:
-                sampling_params[constraint_type] = constraint_value
+                params[constraint_type] = constraint_value
+
+        if tool_call_constraint and has_existing_constraints:
+            if self.tool_choice == "required":
+                logger.warning(
+                    "tool_choice='required' is overriding existing constrained "
+                    "decoding parameters."
+                )
+                for constraint_type in (
+                    "regex",
+                    "ebnf",
+                    "structural_tag",
+                    "json_schema",
+                ):
+                    sampling_params.pop(constraint_type, None)
+                apply_tool_call_constraint(tool_call_constraint, sampling_params)
+            elif tool_call_constraint[0] != "full_assistant_ebnf" and isinstance(
+                self.tool_choice, ToolChoice
+            ):
+                raise ValueError(
+                    "A named tool_choice cannot be combined with response_format, "
+                    "regex, or ebnf: the tool-call constraint and the output "
+                    "constraint cannot both be honored."
+                )
+            else:
+                logger.warning(
+                    "Constrained decoding is not compatible with tool calls."
+                )
+        elif tool_call_constraint:
+            apply_tool_call_constraint(tool_call_constraint, sampling_params)
 
         return sampling_params
 
@@ -2026,6 +2060,45 @@ class ResponseTool(BaseModel):
     def validate_function_tool(self) -> ResponseTool:
         if self.type == "function" and not self.name:
             raise ValueError("Function tools must include a name.")
+        if self.type == "namespace" and self.tools is not None:
+            if not self.name:
+                raise ValueError("Namespace tools must include a name")
+            for definition in self.tools:
+                definition = definition.get("function", definition)
+                child = ResponseTool.model_validate({"type": "function", **definition})
+                if child.type not in ("function", "custom") or not child.name:
+                    raise ValueError(
+                        "Namespace entries must be named function or custom tools"
+                    )
+        return self
+
+
+class ResponseAdditionalTools(BaseModel):
+    type: Literal["additional_tools"]
+    role: Literal["developer"]
+    tools: List[ResponseTool]
+
+    @model_validator(mode="after")
+    def validate_tools(self) -> ResponseAdditionalTools:
+        for tool in self.tools:
+            if tool.type not in ("function", "custom", "namespace"):
+                raise ValueError(
+                    "additional_tools supports function, custom and namespace tools, "
+                    f"got {tool.type!r}"
+                )
+            if not tool.name:
+                raise ValueError("additional_tools entries must include a name")
+            if tool.type == "namespace":
+                if tool.tools is None:
+                    raise ValueError("Namespace tools must include a tools list")
+                for definition in tool.tools:
+                    child = ResponseTool.model_validate(
+                        {"type": "function", **definition.get("function", definition)}
+                    )
+                    if child.type not in ("function", "custom") or not child.name:
+                        raise ValueError(
+                            "Namespace entries must be named function or custom tools"
+                        )
         return self
 
 
@@ -2057,7 +2130,21 @@ ResponseInputOutputItem: TypeAlias = Union[
     ResponseInputItemParam,
     "ResponseReasoningItem",
     ResponseFunctionToolCall,
+    ResponseCustomToolCall,
 ]
+
+
+ResponseIncludable = Literal[
+    "code_interpreter_call.outputs",
+    "computer_call_output.output.image_url",
+    "file_search_call.results",
+    "message.input_image.image_url",
+    "message.output_text.logprobs",
+    # Sent by Codex. Output text is never encrypted here, so there is nothing to add.
+    "output.encrypted_content",
+    "reasoning.encrypted_content",
+]
+_RESPONSE_INCLUDABLES = frozenset(get_args(ResponseIncludable))
 
 
 class ResponsesRequest(PDRoutingFields):
@@ -2071,18 +2158,7 @@ class ResponsesRequest(PDRoutingFields):
 
     # Core OpenAI API fields (ordered by official documentation)
     background: Optional[bool] = False
-    include: Optional[
-        List[
-            Literal[
-                "code_interpreter_call.outputs",
-                "computer_call_output.output.image_url",
-                "file_search_call.results",
-                "message.input_image.image_url",
-                "message.output_text.logprobs",
-                "reasoning.encrypted_content",
-            ]
-        ]
-    ] = None
+    include: Optional[List[ResponseIncludable]] = None
     # Preserve JSON input for downstream validation; SDK TypedDicts discard extra fields.
     input: Union[str, List[Dict[str, Any]], List[ResponseInputOutputItem]] = Field(
         union_mode="left_to_right"
@@ -2170,6 +2246,24 @@ class ResponsesRequest(PDRoutingFields):
 
     @model_validator(mode="before")
     @classmethod
+    def drop_unknown_includes(cls, values):
+        """Ignore include values this server does not know, as clients add new
+        ones (Codex sent output.encrypted_content) faster than servers learn them;
+        each only asks for extra output, so dropping one is safe."""
+        if not isinstance(values, dict):
+            return values
+        include = values.get("include")
+        if not isinstance(include, list):
+            return values
+        unknown = [v for v in include if v not in _RESPONSE_INCLUDABLES]
+        if unknown:
+            logger.warning("Ignoring unsupported Responses include values: %s", unknown)
+            kept = [v for v in include if v in _RESPONSE_INCLUDABLES]
+            values = {**values, "include": kept}
+        return values
+
+    @model_validator(mode="before")
+    @classmethod
     def normalize_responses_input(cls, values):
         if not isinstance(values, dict):
             return values
@@ -2188,6 +2282,11 @@ class ResponsesRequest(PDRoutingFields):
     def _normalize_input_item_for_validation(item):
         if not isinstance(item, dict):
             return item
+
+        if item.get("type") == "additional_tools":
+            return ResponseAdditionalTools.model_validate(item).model_dump(
+                exclude_none=True
+            )
 
         # an output item replayed into input carries a string id; without this it'd
         # be read as an item-reference, drop its content, and fail as an empty {}.
@@ -2609,6 +2708,7 @@ ResponseInputOutputItem: TypeAlias = Union[
     ResponseInputItemParam,
     "ResponseReasoningItem",
     ResponseFunctionToolCall,
+    ResponseCustomToolCall,
 ]
 
 

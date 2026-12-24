@@ -19,7 +19,6 @@ import multiprocessing as mp
 import signal
 import threading
 import time
-import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -58,6 +57,7 @@ from sglang.srt.managers.scheduler import run_scheduler_process
 from sglang.srt.managers.utils import is_health_check_generate_req
 from sglang.srt.mem_cache.hicache_storage import merge_l3_layouts
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
+from sglang.srt.observability.log_redaction import format_exception_traceback
 from sglang.srt.observability.req_time_stats import DPControllerReqTimeStats
 from sglang.srt.observability.startup_time import aggregate_scheduler_startup_times
 from sglang.srt.observability.trace import process_tracing_init, trace_set_thread_info
@@ -86,7 +86,10 @@ from sglang.srt.utils.network import (
     get_zmq_socket,
     get_zmq_socket_on_host,
 )
-from sglang.srt.utils.process import kill_itself_when_parent_died
+from sglang.srt.utils.process import (
+    ignore_group_stop_signals,
+    kill_itself_when_parent_died,
+)
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.watchdog import Watchdog
 
@@ -945,6 +948,9 @@ def run_data_parallel_controller_process(
     setproctitle.setproctitle("sglang::data_parallel_controller")
     faulthandler.enable()
     kill_itself_when_parent_died()
+    # This process routes requests to the schedulers, so it must outlive a
+    # group-delivered stop bundle for the tokenizer manager's drain to finish.
+    ignore_group_stop_signals()
     parent_process = psutil.Process().parent()
 
     load_plugins()
@@ -996,6 +1002,6 @@ def run_data_parallel_controller_process(
             )
     except Exception:
         logger.error(
-            f"DataParallelController hit an exception: {traceback.format_exc()}"
+            f"DataParallelController hit an exception: {format_exception_traceback()}"
         )
         parent_process.send_signal(signal.SIGQUIT)

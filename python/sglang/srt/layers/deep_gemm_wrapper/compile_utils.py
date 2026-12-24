@@ -182,7 +182,11 @@ def _maybe_compile_deep_gemm_one_type_all(
             f"{' It only takes a little time (typically 1 sec) if you have run `python3 -m sglang.compile_deep_gemm`. ' if not _IN_PRECOMPILE_STAGE else ''}"
         )
 
-        with _local_rank_compile_lock(kernel_type, n, k, num_groups):
+        from sglang.srt.observability.compile_time import compiling
+
+        with compiling("deep_gemm"), _local_rank_compile_lock(
+            kernel_type, n, k, num_groups
+        ):
             _compile_deep_gemm_one_type_all(
                 kernel_type=kernel_type,
                 n=n,

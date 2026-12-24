@@ -17,6 +17,7 @@ torch.cuda.CUDAGraph per shape.
 
 from __future__ import annotations
 
+import os
 from contextlib import AbstractContextManager, contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
@@ -51,6 +52,13 @@ if TYPE_CHECKING:
         BaseCudaGraphRunner,
     )
     from sglang.srt.model_executor.runner.shape_key import ShapeKey
+
+
+def _graph_capture_warmup_iters() -> int:
+    """Eager warmups before each graph capture: SGLANG_BOOT_CAPTURE_WARMUPS (default 2, at least 1).
+
+    The first warmup loads kernels and allocates workspace outside the recording; a second repeats the same work."""
+    return max(1, int(os.environ.get("SGLANG_BOOT_CAPTURE_WARMUPS", "2")))
 
 
 def _allocate_output_buffer(output: Any) -> Optional[Any]:
@@ -165,12 +173,13 @@ class FullCudaGraphBackend(BaseGraphBackend):
         # Two warmups so kernels are loaded and one-time setup is paid before capture.
         # post_warmup_hook lets the attention backend reset state that warmup mutated.
         warmup_output = None
-        for warmup_step in range(2):
+        warmup_iters = _graph_capture_warmup_iters()
+        for warmup_step in range(warmup_iters):
             self._device_module.synchronize()
             self._tp_group.barrier()
             with self._precarve.measure():
                 output = forward_fn()
-            if self._reuse_output_buffer and warmup_step == 1:
+            if self._reuse_output_buffer and warmup_step == warmup_iters - 1:
                 warmup_output = output
             del output
             if profiler is not None:

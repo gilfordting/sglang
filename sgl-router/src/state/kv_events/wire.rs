@@ -355,9 +355,10 @@ impl<'de> Deserialize<'de> for KvEventBatch {
                 let ts: f64 = seq
                     .next_element()?
                     .ok_or_else(|| de::Error::missing_field("ts"))?;
-                let events: Vec<KvCacheEvent> = seq
+                let events: Vec<WireEvent> = seq
                     .next_element()?
                     .ok_or_else(|| de::Error::missing_field("events"))?;
+                let events: Vec<KvCacheEvent> = events.into_iter().filter_map(|e| e.0).collect();
                 // attn_dp_rank may be present-as-nil, present-as-int, or
                 // omitted entirely under msgspec's `omit_defaults`.
                 let attn_dp_rank: Option<u32> = seq.next_element()?.unwrap_or(None);
@@ -376,7 +377,22 @@ impl<'de> Deserialize<'de> for KvEventBatch {
     }
 }
 
+/// One entry of a batch's `events`: `None` for the per-request events
+/// (`RequestCached`, `RequestFinished`) that carry nothing to route on.
+struct WireEvent(Option<KvCacheEvent>);
+
 impl<'de> Deserialize<'de> for KvCacheEvent {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        WireEvent::deserialize(deserializer)?
+            .0
+            .ok_or_else(|| de::Error::custom("per-request event has nothing to route on"))
+    }
+}
+
+impl<'de> Deserialize<'de> for WireEvent {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
@@ -429,13 +445,13 @@ impl<'de> Deserialize<'de> for KvCacheEvent {
         struct EventVisitor;
 
         impl<'de> Visitor<'de> for EventVisitor {
-            type Value = KvCacheEvent;
+            type Value = WireEvent;
 
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("a tagged msgpack map {\"type\": class_name, ...fields}")
             }
 
-            fn visit_map<A>(self, mut map: A) -> Result<KvCacheEvent, A::Error>
+            fn visit_map<A>(self, mut map: A) -> Result<WireEvent, A::Error>
             where
                 A: MapAccess<'de>,
             {
@@ -467,7 +483,7 @@ impl<'de> Deserialize<'de> for KvCacheEvent {
                 }
                 let tag = tag.ok_or_else(|| de::Error::missing_field("type"))?;
                 let is_bigram = token_ids.as_ref().is_some_and(|tokens| tokens.1);
-                match tag.as_str() {
+                let event: Result<KvCacheEvent, A::Error> = match tag.as_str() {
                     "BlockStored" => Ok(KvCacheEvent::BlockStored(BlockStored {
                         block_hashes: block_hashes
                             .ok_or_else(|| de::Error::missing_field("block_hashes"))?
@@ -491,11 +507,15 @@ impl<'de> Deserialize<'de> for KvCacheEvent {
                         medium,
                     })),
                     "AllBlocksCleared" => Ok(KvCacheEvent::AllBlocksCleared),
+                    // Per-request events for the publisher's own subscriber (the KV
+                    // oracle); nothing to route on.
+                    "RequestCached" | "RequestFinished" => return Ok(WireEvent(None)),
                     other => Err(de::Error::unknown_variant(
                         other,
                         &["BlockStored", "BlockRemoved", "AllBlocksCleared"],
                     )),
-                }
+                };
+                event.map(|e| WireEvent(Some(e)))
             }
         }
 
@@ -1200,5 +1220,27 @@ mod tests {
             }
             other => panic!("expected PayloadTooLarge, got {other:?}"),
         }
+    }
+
+    /// `RequestCached` and `RequestFinished`, which every publisher sends, are
+    /// skipped; the batch's other events decode.
+    #[test]
+    fn request_events_are_skipped() {
+        let mut cached = Vec::new();
+        write_event_map(&mut cached, "RequestCached", 2);
+        write_key(&mut cached, "request_tag");
+        mp::write_str(&mut cached, "r1").unwrap();
+        write_key(&mut cached, "prompt_block_hashes");
+        write_i64_array(&mut cached, &[-5, 7]);
+        let mut finished = Vec::new();
+        write_event_map(&mut finished, "RequestFinished", 1);
+        write_key(&mut finished, "output_block_hashes");
+        write_i64_array(&mut finished, &[9]);
+        let removed = build_block_removed_bytes(&[3], None);
+        let bytes = build_batch_bytes(1.0, &[cached, removed, finished], Some(0), true);
+
+        let batch = decode_event_batch(&bytes).expect("decode");
+        assert_eq!(batch.events.len(), 1);
+        assert!(matches!(&batch.events[0], KvCacheEvent::BlockRemoved(_)));
     }
 }

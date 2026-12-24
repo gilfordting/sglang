@@ -293,6 +293,12 @@ class TestSamplingParamsVerify(CustomTestCase):
         """Test that a small positive repetition_penalty (e.g. 1e-3) is accepted."""
         self._make(repetition_penalty=1e-3).verify(self.VOCAB_SIZE)
 
+    def test_repetition_penalty_below_minimum_raises(self):
+        """Test that verify() rejects a repetition_penalty small enough to overflow the logits."""
+        sp = self._make(repetition_penalty=1e-45)
+        with self.assertRaises(ValueError):
+            sp.verify(self.VOCAB_SIZE)
+
     # --- min_new_tokens / max_new_tokens ---
     def test_negative_min_new_tokens_raises(self):
         """Test that verify() rejects negative min_new_tokens."""

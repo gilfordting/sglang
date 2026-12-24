@@ -1,3 +1,4 @@
+import time
 from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -6,15 +7,21 @@ from typing import Callable, Deque, Dict, List, Optional, Protocol
 import torch
 
 
-def device_timer_ctx(timer: Optional["DeviceTimer"], category: str):
+def device_timer_ctx(
+    timer: Optional["DeviceTimer"], category: str, num_reqs: Optional[int] = None
+):
     """Timing context for one forward segment; no-op when the timer is absent.
 
     A segment that skips this stays out of the fwd_occupancy numerator while
     still counting in its wall-clock denominator, i.e. reads as GPU idle.
+    ``num_reqs`` is the batch's request count, when the call site knows it.
     """
     if timer is None:
         return nullcontext()
-    return timer.wrap(metadata={"category": category})
+    metadata = {"category": category}
+    if num_reqs is not None:
+        metadata["num_reqs"] = num_reqs
+    return timer.wrap(metadata=metadata)
 
 
 class TimingObserver(Protocol):
@@ -67,10 +74,14 @@ class DeviceTimer:
             interval.observer.on_interval_start(interval)
         self._intervals.append(interval)
         self._in_wrap = True
+        cpu_start = time.perf_counter()
         try:
             yield
         finally:
             self._in_wrap = False
+            # CPU time spent issuing this region's work: when it approaches the
+            # GPU time, the GPU was waiting on launches.
+            metadata = {**metadata, "cpu_launch_s": time.perf_counter() - cpu_start}
             interval.end(metadata=metadata)
             self._report()
 

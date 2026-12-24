@@ -1511,6 +1511,20 @@ def fastsafetensors_weights_iterator(
     # ModelRunner has already set this process's device (its gpu_id).
     device = torch.device("cuda", torch.cuda.current_device())
 
+    # Skip GDS outright where it cannot work, rather than failing cuFile
+    # registration per loader and falling back. Set by env, not
+    # --model-loader-extra-config, which the draft's loader also validates.
+    if os.environ.get("SGLANG_FASTSAFETENSORS_NOGDS", "").lower() in ("1", "true"):
+        enable_gds = False
+
+    # Bounce-buffer size and copy threads of the no-GDS copier; unset keeps
+    # the library defaults (16 MiB, 16 threads).
+    io_kwargs = {}
+    if bbuf_size_kb := os.environ.get("SGLANG_FASTSAFETENSORS_BBUF_SIZE_KB"):
+        io_kwargs["bbuf_size_kb"] = int(bbuf_size_kb)
+    if max_threads := os.environ.get("SGLANG_FASTSAFETENSORS_MAX_THREADS"):
+        io_kwargs["max_threads"] = int(max_threads)
+
     weight_files_sub_lists = [
         hf_weights_files[i : i + pg.size()]
         for i in range(0, len(hf_weights_files), pg.size())
@@ -1526,7 +1540,7 @@ def fastsafetensors_weights_iterator(
         disable=False,
         bar_format=_BAR_FORMAT,
     ):
-        loader = SafeTensorsFileLoader(pg, device, nogds=not enable_gds)
+        loader = SafeTensorsFileLoader(pg, device, nogds=not enable_gds, **io_kwargs)
         rank_file_map = {i: [f] for i, f in enumerate(f_list)}
         loader.add_filenames(rank_file_map)
         try:

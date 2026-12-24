@@ -507,8 +507,11 @@ class Envs:
     SGLANG_OTLP_EXPORTER_MAX_EXPORT_BATCH_SIZE = EnvInt(64)
     SGLANG_TRACE_ASYNC = EnvBool(False)
     SGLANG_TRACE_ASYNC_FLUSH_THRESHOLD = EnvInt(100)
+    SGLANG_TRACE_REQUEST_HEADERS = EnvTuple(tuple())
     SGLANG_ENABLE_METRICS_DEVICE_TIMER = EnvBool(False)
     SGLANG_ENABLE_METRICS_DP_ATTENTION = EnvBool(False)
+    # By default only the first rank of each attention TP/CP group traces.
+    SGLANG_TRACE_ALL_RANKS = EnvBool(False)
     SGLANG_TRACE_LOGITS_E2E = EnvBool(False)
     SGLANG_TRACE_LOGITS_E2E_SYNC = EnvBool(False)
     SGLANG_TRACE_SAMPLER_E2E = EnvBool(False)
@@ -743,6 +746,7 @@ class Envs:
     SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION = EnvBool(False)
     SGLANG_REQ_WAITING_TIMEOUT = EnvFloat(-1)  # in seconds
     SGLANG_REQ_RUNNING_TIMEOUT = EnvFloat(-1)  # in seconds
+    SGLANG_FIRST_TOKEN_TIMEOUT = EnvFloat(-1)  # in seconds
     # Non-streaming requests flush intermediate outputs every N decoded tokens.
     SGLANG_FORCE_STREAM_INTERVAL = EnvInt(50)
     # Most per-request states the detokenizer keeps; past it, the oldest is
@@ -905,6 +909,13 @@ class Envs:
     # Tool calling and native web search
     # ===================================================================
     SGLANG_FORWARD_UNKNOWN_TOOLS = EnvBool(False)
+    # Chat requests: remember tool `parameters` schemas that already passed
+    # type normalization, $defs hoisting and Draft 2020-12 meta-validation
+    # (keyed by their JSON text) and skip all three for an identical schema.
+    # jsonschema's check_schema costs milliseconds per tool on the API
+    # server's event loop, and agent traffic resends the same tools with every
+    # turn. Value: cache entries (0 = off).
+    SGLANG_TOOL_SCHEMA_CACHE_SIZE = EnvInt(0)
     # Native web search (Exa). EXA_API_KEY is the vendor BYOK credential
     # (kept as-is, not renamed to SGLANG_*); the SGLANG_EXA_* knobs tune the
     # request defaults for the built-in GPT-OSS web_search tool.
@@ -1884,9 +1895,11 @@ class Envs:
     # Which speculative decisions rank 0 broadcasts to its TP group. Comma
     # separated presets ("all", "rng", "init", "off"), or SpecTpSyncSite slugs
     # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".
-    # The default syncs only the startup memory probes: ranks compute every per-step
-    # decision alike. If TP ranks still diverge or hang, set "all" and report a repro.
-    SGLANG_SPEC_TP_SYNC = EnvStr(_k31_gb_best("all,-dflash-accept-greedy", "init"))
+    # The default syncs the startup memory probes and every site that draws from the
+    # RNG ("rng"): the DFlash selector samples with rank-local uniforms and scores, so
+    # without rank 0's broadcast TP ranks commit different tokens and then hang in
+    # mismatched collectives. If TP ranks still diverge or hang, set "all".
+    SGLANG_SPEC_TP_SYNC = EnvStr(_k31_gb_best("all,-dflash-accept-greedy", "rng"))
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
@@ -1900,6 +1913,8 @@ class Envs:
     SGLANG_IMAGE_MAX_PIXELS = EnvInt(16384 * 28 * 28)
     SGLANG_RESIZE_RESAMPLE = EnvStr("")
     SGLANG_MM_BUFFER_SIZE_MB = EnvInt(0)
+    # Keep DP-sharded vision encoder collectives aligned across attention TP.
+    SGLANG_MM_RANK_CONSISTENT_ENCODE = EnvBool(False)
     SGLANG_MM_PRECOMPUTE_HASH = EnvBool(False)
     # Read by the Rust preprocessing extension (rust/sglang-mm), not by Python:
     # its CPU pool's thread count. None = unset = min(8, CPU cores).

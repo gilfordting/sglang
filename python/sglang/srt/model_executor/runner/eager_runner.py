@@ -233,7 +233,9 @@ class EagerRunner(BaseRunner):
         # FIXME: add pp_proxy_tensors arg to all models
         kwargs = model_runner._pp_kwargs(pp_proxy_tensors)
 
-        ctx = device_timer_ctx(model_runner.device_timer, "decode")
+        ctx = device_timer_ctx(
+            model_runner.device_timer, "decode", forward_batch.batch_size
+        )
 
         with (
             ctx,
@@ -324,7 +326,9 @@ class EagerRunner(BaseRunner):
             else "extend"
         )
         with (
-            device_timer_ctx(model_runner.device_timer, category),
+            device_timer_ctx(
+                model_runner.device_timer, category, forward_batch.batch_size
+            ),
             forward_context(get_forward_context(), forward_batch=forward_batch),
         ):
             if cp_active and (

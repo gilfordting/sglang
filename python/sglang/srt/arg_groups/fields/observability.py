@@ -58,6 +58,10 @@ class Observability(msgspec.Struct):
         bool,
         "Log the outcome of every prefill pass that evaluates the waiting queue: picked vs left in queue, running and preempted counts, KV free/evictable tokens, and the picked rids (first 16). Logged on attention TP/CP rank 0 only. Passes that return early (e.g. running batch full, no free request slots) are not logged, and a pass that picks nothing is logged only when its counters differ from the previous empty pass. Verbose, so off by default.",
     ] = False
+    log_request_content_on_error: A[
+        bool,
+        "Include request and output content (token ids, grammars, tool arguments) in error and watchdog logs. When off, these logs report sizes only. Independent of --log-requests.",
+    ] = False
     uvicorn_access_log_exclude_prefixes: A[
         List[str],
         Arg(
@@ -107,6 +111,10 @@ class Observability(msgspec.Struct):
     bucket_e2e_request_latency: A[
         Optional[List[float]],
         "The buckets of end-to-end request latency, specified as a list of floats.",
+    ] = None
+    bucket_decode_throughput: A[
+        Optional[List[float]],
+        "The buckets of per-request decode throughput (tokens/s), specified as a list of floats.",
     ] = None
     prompt_tokens_buckets: A[
         Optional[List[str]],

@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+from sglang.srt.observability.log_redaction import (
+    log_request_content_on_error,
+    redact_content,
+    redact_exception,
+)
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -466,6 +471,7 @@ class Req(ReqDllmMixin):
         metrics_collector: Optional[SchedulerMetricsCollector] = None,
         extra_key: Optional[str] = None,
         routing_key: Optional[str] = None,
+        kv_event_tag: Optional[str] = None,
         dimensions: Optional[int] = None,
         encoding_format: Optional[str] = None,
         http_worker_ipc: Optional[str] = None,
@@ -573,6 +579,9 @@ class Req(ReqDllmMixin):
         self._user_cache_salt = self.cache_salt
         self.lora_id = lora_id
         self.routing_key = routing_key
+        self.kv_event_tag = kv_event_tag
+        # Whether this request published its RequestCached KV event.
+        self.kv_event_prompt_published = False
 
         # Lazy extra buffer + spec: False when the finishing verify wrote the
         # keep slot or had no plan, so the keep slot may not hold the state at
@@ -1372,10 +1381,10 @@ class Req(ReqDllmMixin):
                         matched = re.search(stop_regex_str, tail_str)
                     except (re.error, RecursionError) as e:
                         logger.warning(
-                            "req %s: invalid stop_regex %r (%s); aborting the request",
+                            "req %s: invalid stop_regex %s (%s); aborting the request",
                             self.rid,
-                            stop_regex_str,
-                            e,
+                            redact_content(stop_regex_str),
+                            redact_exception(e),
                         )
                         self.finished_reason = FINISH_ABORT(
                             f"invalid stop_regex {stop_regex_str!r}: {e}",
@@ -1657,9 +1666,12 @@ class Req(ReqDllmMixin):
         error_msg: str,
         status_code: int = HTTPStatus.BAD_REQUEST,
         err_type: str = "BadRequestError",
+        *,
+        log_msg: Optional[str] = None,
     ):
+        # log_msg replaces error_msg in the server log; the client gets error_msg.
         if get_parallel().tp_rank == 0:
-            logger.error(f"{error_msg}, {self.rid=}")
+            logger.error(f"{error_msg if log_msg is None else log_msg}, {self.rid=}")
         # Session requests share historical multimodal inputs with their prior
         # request. The session owns and releases those features when it closes.
         self.release_mm_inputs_on_abort()
@@ -1718,6 +1730,13 @@ class Req(ReqDllmMixin):
         self.update_reasoning_tokens(token_id[consumed:], think_end_ids)
 
     def __repr__(self):
+        if not log_request_content_on_error():
+            return (
+                f"Req(rid={self.rid}, "
+                f"input_len={len(self.origin_input_ids)}, "
+                f"output_len={len(self.output_ids)}, "
+                f"grammar={None if self.grammar is None else type(self.grammar).__name__})"
+            )
         return (
             f"Req(rid={self.rid}, "
             f"input_ids={self.origin_input_ids}, output_ids={self.output_ids}, "
@@ -1968,6 +1987,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # the check of whether to prefill new requests.
     # This is an optimization to reduce the overhead of the prefill check.
     batch_is_full: bool = False
+    # Snapshot of (full_avail, mamba_avail, allocatable_reqs, running_rids) when
+    # batch_is_full was latched; cleared once the latch resets.
+    batch_is_full_latch_state: Optional[Tuple[int, int, int, Tuple[str, ...]]] = None
 
     # For chunked prefill in PP
     chunked_req: Optional[Req] = None

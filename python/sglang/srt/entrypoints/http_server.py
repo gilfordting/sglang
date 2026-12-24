@@ -75,6 +75,12 @@ from fastapi.routing import APIRoute
 from pydantic import ValidationError
 from uvicorn.supervisors.multiprocess import Multiprocess
 
+from sglang.srt.observability.log_redaction import (
+    exception_messages_kept,
+    log_loop_exception,
+    redact_exception,
+    redact_exception_logs,
+)
 from sglang.srt.configs.model_config import load_joint_head_config, load_pointer_head
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
@@ -96,6 +102,10 @@ from sglang.srt.entrypoints.ollama.protocol import (
 )
 from sglang.srt.entrypoints.ollama.serving import OllamaServing
 from sglang.srt.entrypoints.openai.chat_encoding_adapters import native_text_parser
+from sglang.srt.entrypoints.openai.client_error_log import (
+    log_client_error,
+    log_validation_error,
+)
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
     ClassifyRequest,
@@ -188,10 +198,15 @@ from sglang.srt.managers.tokenizer_manager import (
     TokenizerManager,
     get_tokenizer_worker_class,
 )
+from sglang.srt.observability.client_errors import ClientErrorClassMiddleware
 from sglang.srt.observability.func_timer import enable_func_timer
 from sglang.srt.observability.http_request_metrics import (
     add_http_request_metrics_middleware,
     init_http_request_metrics,
+)
+from sglang.srt.observability.http_timing import (
+    HttpStartMiddleware,
+    uvicorn_http_protocol,
 )
 from sglang.srt.observability.trace import (
     fastapi_telemetry_disabled_kwargs,
@@ -459,6 +474,12 @@ async def lifespan(fast_api_app: FastAPI):
         )
         warmup_thread.start()
 
+        # This process accepts requests once the lifespan yields, and from then
+        # on an exception message can quote a request. Startup errors above
+        # keep their messages, and so does the warmup thread.
+        asyncio.get_running_loop().set_exception_handler(log_loop_exception)
+        redact_exception_logs()
+
         # Start the HTTP server
         yield
     finally:
@@ -520,6 +541,8 @@ if envs.SGLANG_ENABLE_REQUEST_DECOMPRESSION.get():
 
 # Registered at import so that tokenizer workers, which re-import this module, get it too.
 add_http_request_metrics_middleware(app)
+# Added last so it runs first: TTFT phase metrics start the clock here.
+app.add_middleware(HttpStartMiddleware)
 
 # Include routers
 from sglang.srt.entrypoints.v1_loads import router as v1_loads_router
@@ -544,6 +567,10 @@ from sglang.srt.runtime_context import (
 elastic_ep_router.route_class = ORJSONRoute
 app.include_router(elastic_ep_router)
 
+# Counts 4xx answers by route, status and class. Registered at import so that
+# tokenizer workers get it too; added before the API-key check, which stays
+# outermost, so rejected keys are not counted.
+app.add_middleware(ClientErrorClassMiddleware)
 # Outermost, and registered at import so that tokenizer workers get it too.
 add_api_key_middleware(
     app, get_keys=lambda: (get_serving().api_key, get_serving().admin_api_key)
@@ -607,8 +634,7 @@ def _chat_route_error_response(
     return ORJSONResponse(content=body, status_code=status_code)
 
 
-@app.exception_handler(HTTPException)
-async def validation_exception_handler(request: Request, exc: HTTPException):
+async def _http_exception_response(request: Request, exc: HTTPException):
     """Enrich HTTP exception with status code and other details.
 
     For /v1/responses, emit OpenAI-style nested error envelope:
@@ -669,8 +695,15 @@ async def validation_exception_handler(request: Request, exc: HTTPException):
     return ORJSONResponse(content=error.model_dump(), status_code=exc.status_code)
 
 
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, exc: HTTPException):
+    """The response above, logged when SGLANG_LOG_CLIENT_ERRORS is set."""
+    response = await _http_exception_response(request, exc)
+    log_client_error(response, "HTTPException", exc.detail)
+    return response
+
+
 # Custom exception handlers to change validation error status codes
-@app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
     """Override FastAPI's default 422 validation error with 400.
 
@@ -734,6 +767,19 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         status_code=400,
         content=err.model_dump(),
     )
+
+
+_validation_error_response = validation_exception_handler
+
+
+@app.exception_handler(RequestValidationError)
+async def logged_validation_exception_handler(
+    request: Request, exc: RequestValidationError
+):
+    """The response above, logged when SGLANG_LOG_CLIENT_ERRORS is set."""
+    response = await _validation_error_response(request, exc)
+    log_validation_error(response, request.url.path, exc.errors())
+    return response
 
 
 async def validate_json_request(raw_request: Request):
@@ -995,7 +1041,9 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                 # stop (the request was already aborted upstream) instead of
                 # emitting a 400.
                 if request is not None and await request.is_disconnected():
-                    logger.info(f"[http_server] Client disconnected: {e}")
+                    logger.info(
+                        f"[http_server] Client disconnected: {redact_exception(e)}"
+                    )
                     return
                 out = {
                     "error": {
@@ -1005,7 +1053,7 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                         "retryable": False,
                     }
                 }
-                logger.error(f"[http_server] Error: {e}")
+                logger.error(f"[http_server] Error: {redact_exception(e)}")
                 yield b"data: " + dumps_json(out) + b"\n\n"
             yield b"data: [DONE]\n\n"
 
@@ -1021,7 +1069,7 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
             ).__anext__()
             return orjson_response(ret)
         except ValueError as e:
-            logger.error(f"[http_server] Error: {e}")
+            logger.error(f"[http_server] Error: {redact_exception(e)}")
             return _create_error_response(e)
 
 
@@ -2076,10 +2124,13 @@ async def v1_responses_request(request: ResponsesRequest, raw_request: Request):
         request, raw_request
     )
 
-    # Handle streaming responses
+    # Handle streaming responses. Keep-alive comments bridge thinking pauses
+    # and queue/prefill waits so upstream proxies do not time out the stream.
     if isinstance(result, AsyncGenerator):
+        from sglang.srt.entrypoints.sse_keepalive import stream_sse_with_keepalives
+
         return StreamingResponse(
-            result,
+            stream_sse_with_keepalives(result),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
         )
@@ -2590,6 +2641,8 @@ def _freeze_gc_after_server_warmup(server_args: ServerArgs):
         logger.warning("post-warmup freeze_gc failed", exc_info=True)
 
 
+# Warmup never sees a client request, so its errors keep their messages.
+@exception_messages_kept()
 def _wait_and_warmup(
     server_args: ServerArgs,
     launch_callback: Optional[Callable[[], None]] = None,
@@ -2608,10 +2661,17 @@ def _wait_and_warmup(
         )
 
     if not get_serving().skip_server_warmup and not skip_elastic_joiner_warmup:
+        tic = time.perf_counter()
         if not execute_warmup_func(server_args):
             return
+        record = getattr(_global_state.tokenizer_manager, "record_startup_phase", None)
+        if record is not None:
+            record("warmup", time.perf_counter() - tic)
     else:
         _global_state.tokenizer_manager.server_status = ServerStatus.Up
+    record_ready = getattr(_global_state.tokenizer_manager, "record_startup_ready", None)
+    if record_ready is not None:
+        record_ready()
 
     if post_warmup_callback is not None:
         post_warmup_callback()
@@ -3053,6 +3113,7 @@ def _setup_and_run_http_server(
                     or get_observability().log_level,
                     timeout_keep_alive=envs.SGLANG_TIMEOUT_KEEP_ALIVE.get(),
                     loop="uvloop",
+                    http=uvicorn_http_protocol(),
                     ssl_keyfile=get_serving().ssl_keyfile,
                     ssl_certfile=get_serving().ssl_certfile,
                     ssl_ca_certs=get_serving().ssl_ca_certs,
@@ -3098,6 +3159,9 @@ def _setup_and_run_http_server(
                         or get_observability().log_level,
                         timeout_keep_alive=envs.SGLANG_TIMEOUT_KEEP_ALIVE.get(),
                         loop="uvloop",
+                        # Stamps arrival when parsing starts. Not passed to the
+                        # multi-worker path, which pickles its config.
+                        http=uvicorn_http_protocol(),
                         ssl_keyfile=get_serving().ssl_keyfile,
                         ssl_certfile=get_serving().ssl_certfile,
                         ssl_ca_certs=get_serving().ssl_ca_certs,
@@ -3113,11 +3177,17 @@ def _setup_and_run_http_server(
             # Child processes re-import the app, so no stop hook here.
             from uvicorn.config import LOGGING_CONFIG
 
-            LOGGING_CONFIG["loggers"]["sglang.srt.entrypoints.http_server"] = {
-                "handlers": ["default"],
-                "level": "INFO",
-                "propagate": False,
-            }
+            # Worker processes skip configure_logger, so name the loggers to keep.
+            for name in (
+                "http_server",
+                "openai.serving_base",
+                "openai.client_error_log",
+            ):
+                LOGGING_CONFIG["loggers"][f"sglang.srt.entrypoints.{name}"] = {
+                    "handlers": ["default"],
+                    "level": "INFO",
+                    "propagate": False,
+                }
 
             if get_serving().enable_ssl_refresh:
                 logger.warning(

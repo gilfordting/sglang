@@ -8,6 +8,7 @@ eager breaks; they read the step's real row count from
 
 from __future__ import annotations
 
+import os
 import copy
 import logging
 import time
@@ -49,6 +50,13 @@ logger = logging.getLogger(__name__)
 Body = Callable[[List[torch.Tensor], "ForwardBatch"], List[Optional[torch.Tensor]]]
 # Wraps capture and replay with the body's batch and the bucket's static inputs.
 BatchScope = Callable[["ForwardBatch", List[torch.Tensor]], ContextManager]
+
+
+def _graph_capture_warmup_iters() -> int:
+    """Eager warmups before each graph capture: SGLANG_BOOT_CAPTURE_WARMUPS (default 2, at least 1).
+
+    The first warmup loads kernels and allocates workspace outside the recording; a second repeats the same work."""
+    return max(1, int(os.environ.get("SGLANG_BOOT_CAPTURE_WARMUPS", "2")))
 
 
 def _no_scope(batch: ForwardBatch, inputs: List[torch.Tensor]) -> ContextManager:
@@ -300,7 +308,7 @@ class RowBucketGraphRunner:
         graph = BreakableCUDAGraph()
         with graph_capture(stream=get_or_create_global_graph_capture_stream()) as ctx:
             # The warmups run eagerly; their KV writes repeat the replay's.
-            for _ in range(2):
+            for _ in range(_graph_capture_warmup_iters()):
                 torch.cuda.synchronize()
                 tp_group.barrier()
                 body()

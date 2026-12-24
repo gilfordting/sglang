@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import json
 import functools
 import sys
 import unittest
@@ -65,6 +66,60 @@ register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 
 class InputMessageConstructionTestCase(CustomTestCase):
+    def test_function_call_outputs_without_call_id_answer_pending_calls(self):
+        """Codex replays function_call_output items without call_id; each
+        answers the oldest unanswered call, and one left over becomes a user
+        message after the tool turn instead of a tool message with no id."""
+        call = lambda i: {
+            "type": "function_call",
+            "call_id": i,
+            "name": "weather",
+            "arguments": "{}",
+        }
+        out = lambda text, **extra: {
+            "type": "function_call_output",
+            "output": text,
+            **extra,
+        }
+        for missing in ({}, {"call_id": None}, {"call_id": ""}):
+            with self.subTest(missing=missing):
+                request = ResponsesRequest(
+                    model="x",
+                    store=False,
+                    input=[
+                        {"role": "user", "content": "weather?"},
+                        call("c1"),
+                        call("c2"),
+                        out("second", call_id="c2"),
+                        out("first", **missing),
+                        out("extra", name="shell", **missing),
+                        {"role": "user", "content": "thanks"},
+                    ],
+                )
+                messages = make_serving()._construct_input_messages(request)
+                self.assertEqual(
+                    [
+                        (m["role"], m.get("tool_call_id"), m["content"])
+                        for m in messages
+                        if m["role"] in ("tool", "user")
+                    ],
+                    [
+                        ("user", None, "weather?"),
+                        ("tool", "c2", "second"),
+                        ("tool", "c1", "first"),
+                        ("user", None, "Output of the shell tool:\nextra"),
+                        ("user", None, "thanks"),
+                    ],
+                )
+                self.assertFalse(any("_responses_tool_name" in m for m in messages))
+
+    def test_any_model_name_is_accepted(self):
+        """/v1/responses serves any model name, as /v1/chat/completions does."""
+        serving = make_serving()
+        for model in (None, "x", "some-other-model", "base:adapter"):
+            with self.subTest(model=model):
+                self.assertIsNone(serving._validate_model(model))
+
     def test_previous_response_replays_assistant_text_not_instructions(self):
         serving = make_serving()
         prev_response = Mock(id="resp_prev")
@@ -1507,6 +1562,37 @@ class OutputItemsTestCase(CustomTestCase):
 
         self.assertEqual(len(output_items), 1)
         self.assertIsInstance(output_items[0], ResponseOutputMessage)
+
+    def test_parallel_tool_calls_false_keeps_the_first_call(self):
+        calls = [
+            ToolCallItem(
+                tool_index=i, name="get_weather", parameters=json.dumps({"city": city})
+            )
+            for i, city in enumerate(("Paris", "Tokyo"))
+        ]
+        for parallel, cities in ((True, ["Paris", "Tokyo"]), (False, ["Paris"])):
+            request = self._function_tool_request()
+            request.parallel_tool_calls = parallel
+            with patch(
+                "sglang.srt.entrypoints.openai.serving_responses.FunctionCallParser"
+            ) as parser_cls:
+                instance = parser_cls.return_value
+                instance.has_tool_call.return_value = True
+                instance.parse_non_stream.return_value = ("", list(calls))
+                output_items = self.serving._make_response_output_items(
+                    request,
+                    "raw model output",
+                    tokenizer=Mock(),
+                    require_reasoning=False,
+                )
+            self.assertEqual(
+                [
+                    json.loads(item.arguments)["city"]
+                    for item in output_items
+                    if isinstance(item, ResponseFunctionToolCall)
+                ],
+                cities,
+            )
 
 
 class InklingOutputItemsTestCase(CustomTestCase):

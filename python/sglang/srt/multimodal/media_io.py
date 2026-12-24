@@ -178,7 +178,8 @@ def download_remote_media(url: str, timeout: float) -> bytes:
         raise ValueError("media URL timeout must be positive")
 
     session = get_mm_http_session()
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    deadline = started + timeout
     current_url = url
 
     for redirect_count in range(_MAX_MEDIA_URL_REDIRECTS + 1):
@@ -237,6 +238,9 @@ def download_remote_media(url: str, timeout: float) -> bytes:
                         f"Remote media exceeds the {max_bytes} byte download limit"
                     )
                 content.extend(chunk)
+            from sglang.srt.observability.media_metrics import note_media_fetch
+
+            note_media_fetch(len(content), time.monotonic() - started)
             return bytes(content)
 
     raise AssertionError("unreachable")
@@ -250,6 +254,9 @@ def get_mm_http_session() -> requests.Session:
     session = getattr(_mm_http_session, "session", None)
     if session is None or getattr(_mm_http_session, "pid", None) != pid:
         session = requests.Session()
+        # Hosts with a User-Agent policy (Wikimedia Commons) answer the bare
+        # python-requests identity with 403.
+        session.headers["User-Agent"] = "Mozilla/5.0 (compatible; mm-loader/1.0)"
         _mm_http_session.session = session
         _mm_http_session.pid = pid
     return session
@@ -451,7 +458,7 @@ def load_audio(
 @dataclass
 class ImageData:
     url: str
-    detail: Optional[Literal["auto", "low", "high"]] = "auto"
+    detail: Optional[Literal["auto", "low", "high", "original"]] = "auto"
     max_dynamic_patch: Optional[int] = None
     preprocess_kwargs: Optional[Dict] = None
     content_hash: Optional[str] = None
@@ -748,7 +755,7 @@ def sample_video_frames(video, *, desired_fps: int, max_frames: int) -> list[int
 
 def encode_video(video_path, frame_count_limit=None):
     if not os.path.exists(video_path):
-        logger.error(f"Video {video_path} does not exist")
+        logger.error("Video does not exist")
         return []
 
     if frame_count_limit == 0:

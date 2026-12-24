@@ -2126,7 +2126,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[LogitsProcessorOutput, PPProxyTensors]:
         timer_ctx = device_timer_ctx(
-            self.model_runner.device_timer, forward_batch.forward_mode.name.lower()
+            self.model_runner.device_timer,
+            forward_batch.forward_mode.name.lower(),
+            forward_batch.batch_size,
         )
         shared_read_ends = SharedReadEnds.UNKNOWN
         if self.backend.supports_shared_read_events:

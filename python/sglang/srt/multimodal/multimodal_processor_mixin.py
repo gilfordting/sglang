@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import time
 from contextlib import contextmanager
 from typing import Any, List, Optional, Tuple
 
@@ -15,6 +16,11 @@ from sglang.srt.multimodal.media_io import (
 )
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
+from sglang.srt.observability.log_redaction import redact_exception
+from sglang.srt.observability.media_metrics import (
+    begin_media_item,
+    observe_media_item,
+)
 from sglang.srt.utils import logger
 
 
@@ -196,6 +202,38 @@ class MultimodalProcessorMixin:
 
     @classmethod
     def _load_single_item(
+        cls,
+        data,
+        modality: Modality,
+        frame_count_limit=None,
+        audio_sample_rate: Optional[int] = None,
+        discard_alpha_channel=True,
+        video_decode_device: Optional[str] = None,
+    ):
+        """
+        Load a single multimodal data, counting it in the media metrics.
+
+        See ``_load_single_item_untimed``; precomputed inputs are not counted.
+        """
+        if cls._is_preprocessed_input(data):
+            return data
+        begin_media_item()
+        load_start = time.perf_counter()
+        item = cls._load_single_item_untimed(
+            data,
+            modality,
+            frame_count_limit=frame_count_limit,
+            audio_sample_rate=audio_sample_rate,
+            discard_alpha_channel=discard_alpha_channel,
+            video_decode_device=video_decode_device,
+        )
+        observe_media_item(
+            modality.name.lower(), data, time.perf_counter() - load_start
+        )
+        return item
+
+    @classmethod
+    def _load_single_item_untimed(
         cls,
         data,
         modality: Modality,
@@ -406,11 +444,12 @@ class MultimodalProcessorMixin:
             try:
                 result = await asyncio.wrap_future(future)
             except ValueError as e:
+                # The message quotes the media source the client sent.
                 logger.info(
                     "[load_mm_data(simple)] invalid %s data at index=%d: %s",
                     modality.name,
                     idx,
-                    e,
+                    redact_exception(e),
                 )
                 raise ValueError(
                     f"An exception occurred while loading {modality.name} data "

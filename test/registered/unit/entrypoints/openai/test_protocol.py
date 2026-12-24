@@ -93,8 +93,58 @@ class TestChatCompletionRequest(CustomTestCase):
             self._chat_request(**params)
         self.assertEqual([error["loc"] for error in ctx.exception.errors()], [(field,)])
 
+    def test_image_detail_accepts_original(self):
+        for detail in ("auto", "low", "high", "original"):
+            with self.subTest(detail=detail):
+                request = ChatCompletionRequest(
+                    model="test-model",
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": "data:image/png;base64,AAAA",
+                                        "detail": detail,
+                                    },
+                                }
+                            ],
+                        }
+                    ]
+                )
+                self.assertEqual(request.messages[0].content[0].image_url.detail, detail)
+        with self.assertRaises(ValidationError):
+            ChatCompletionRequest(
+                model="test-model",
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": "x", "detail": "ultra"},
+                            }
+                        ],
+                    }
+                ]
+            )
+
+    def test_response_format_that_is_not_an_object_is_a_validation_error(self):
+        for value in ("json_object", "", 3, ["json_object"]):
+            with self.subTest(response_format=value):
+                with self.assertRaises(ValidationError):
+                    ChatCompletionRequest.model_validate(
+                        {
+                            "model": "test-model",
+                            "messages": [{"role": "user", "content": "Hello"}],
+                            "response_format": value,
+                        }
+                    )
+
     def test_full_assistant_ebnf_preserves_explicit_output_constraints(self):
         constraint = ("full_assistant_ebnf", 'root ::= "generated"')
+        tools = [{"type": "function", "function": {"name": "search"}}]
         for explicit in (
             {},
             {"ebnf": 'root ::= "OK"'},
@@ -104,7 +154,8 @@ class TestChatCompletionRequest(CustomTestCase):
                 request = ChatCompletionRequest(
                     model="test",
                     messages=[{"role": "user", "content": "Hi"}],
-                    tool_choice="required",
+                    tools=tools,
+                    tool_choice="auto",
                     **explicit,
                 )
                 params = request.to_sampling_params([], {}, constraint)
@@ -117,6 +168,64 @@ class TestChatCompletionRequest(CustomTestCase):
                     )
                 else:
                     self.assertEqual(params["ebnf"], constraint[1])
+
+    def test_required_full_assistant_ebnf_overrides_output_constraints(self):
+        constraint = ("full_assistant_ebnf", 'root ::= "generated"')
+        for explicit in (
+            {"ebnf": 'root ::= "OK"'},
+            {"response_format": {"type": "json_object"}},
+        ):
+            with self.subTest(explicit=explicit):
+                request = ChatCompletionRequest(
+                    model="test",
+                    messages=[{"role": "user", "content": "Hi"}],
+                    tool_choice="required",
+                    **explicit,
+                )
+                params = request.to_sampling_params([], {}, constraint)
+                self.assertTrue(params["ebnf_full_assistant"])
+                self.assertEqual(params["ebnf"], constraint[1])
+                self.assertNotIn("json_schema", params)
+
+    def test_required_tool_constraint_overrides_response_format(self):
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Hi"}],
+            tool_choice="required",
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "final_answer",
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "answer": {"type": "string"},
+                        },
+                        "required": ["answer"],
+                    },
+                },
+            },
+        )
+        tool_schema = {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "enum": ["search"]},
+                    "parameters": {"type": "object", "properties": {}},
+                },
+                "required": ["name", "parameters"],
+            },
+        }
+
+        params = req.to_sampling_params(
+            stop=[],
+            model_generation_config={},
+            tool_call_constraint=("json_schema", tool_schema),
+        )
+
+        self.assertEqual(json.loads(params["json_schema"]), tool_schema)
 
     def test_json_schema_strict_requires_json_boolean(self):
         base_request = {
@@ -311,6 +420,28 @@ class TestChatCompletionRequest(CustomTestCase):
         self.assertEqual(request.reasoning_effort, "none")
         self.assertFalse(request.chat_template_kwargs.get("thinking"))
         self.assertFalse(request.chat_template_kwargs.get("enable_thinking"))
+
+    def test_chat_completion_reasoning_enabled_false_disables_thinking(self):
+        """OpenRouter turns reasoning off with {"enabled": false}."""
+        messages = [{"role": "user", "content": "Hello"}]
+        for reasoning in (
+            {"enabled": False},
+            {"enable": "false"},
+            {"enabled": "off"},
+            {"enabled": "0"},
+        ):
+            with self.subTest(reasoning=reasoning):
+                request = ChatCompletionRequest(
+                    model="test-model", messages=messages, reasoning=reasoning
+                )
+                self.assertIs(request.chat_template_kwargs["thinking"], False)
+                self.assertIs(request.chat_template_kwargs["enable_thinking"], False)
+        for reasoning in ({}, {"enabled": "maybe"}):
+            with self.subTest(reasoning=reasoning):
+                request = ChatCompletionRequest(
+                    model="test-model", messages=messages, reasoning=reasoning
+                )
+                self.assertNotIn("thinking", request.chat_template_kwargs or {})
 
     def test_chat_completion_extended_reasoning_effort_levels(self):
         """Extended effort levels work in both supported request forms."""

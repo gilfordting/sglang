@@ -35,6 +35,9 @@ def rocm_pinnable_share_bytes() -> Optional[int]:
             limit = int(f.read()) * resource.getpagesize()
     except (OSError, ValueError):
         return None
+    if limit <= 0:
+        # Containers can show 0 here (the sysfs entry, not the driver's limit): not visible
+        return None
     ranks = base.ranks_per_host()
     return (limit - ROCM_PINNED_RESERVE_BYTES * ranks) // ranks
 

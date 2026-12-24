@@ -28,7 +28,6 @@ import socket
 import sys
 import threading
 import time
-import traceback
 from array import array
 from collections import deque
 from contextlib import nullcontext
@@ -150,6 +149,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     get_server_return_hidden_states_mode,
 )
 from sglang.srt.multimodal.mm_utils import has_valid_data
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
 )
@@ -157,6 +157,10 @@ from sglang.srt.multimodal.transport import determine_tensor_transport_mode
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
 from sglang.srt.multimodal.transport.cuda_vmm import CudaVmmFeatureTransport
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
+from sglang.srt.observability.engine_signals import ArrivalTracker
+from sglang.srt.observability.http_timing import set_write_delay_observer
+from sglang.srt.observability.log_redaction import format_exception_traceback
+from sglang.srt.observability.media_metrics import set_media_observer
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_TOKENIZER,
     TokenizerMetricsCollector,
@@ -179,6 +183,16 @@ from sglang.srt.observability.request_dump import (
 from sglang.srt.observability.request_logger import RequestLogger
 from sglang.srt.observability.request_metrics_exporter import (
     RequestMetricsExporterManager,
+)
+from sglang.srt.observability.request_phases import (
+    decode_cause_counts,
+    decode_phases,
+    e2e_breakdown,
+    no_decode_phases,
+    queue_breakdown,
+    scheduler_phase_view,
+    ttft_breakdown,
+    ttft_phases,
 )
 from sglang.srt.observability.trace import SpanAttributes, extract_trace_headers
 from sglang.srt.runtime_context import (
@@ -301,6 +315,8 @@ class ReqState:
     # The latest stats the scheduler sent; see RequestOutputStats for when.
     request_stats: Optional[RequestOutputStats] = None
     ttft_observed: bool = False
+    # TTFT parts kept from the first token for the E2E breakdown at finish.
+    ttft_parts: Optional[Dict[str, float]] = None
 
     dispatched: bool = False
     abort_sent: bool = False
@@ -402,6 +418,19 @@ class ReqState:
 
     # For return_prompt_token_ids: stores prompt token IDs captured after tokenization
     prompt_token_ids: Optional[List[int]] = None
+
+
+def _handler_failure_finish_reason(error: BaseException) -> Dict[str, Any]:
+    # Mirrors the status the HTTP entrypoints return for each exception.
+    if isinstance(error, fastapi.HTTPException):
+        status_code = error.status_code
+    elif isinstance(error, ValueError):
+        status_code = HTTPStatus.BAD_REQUEST
+    elif isinstance(error, Exception):
+        status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+    else:
+        status_code = None
+    return {"type": "abort", "message": str(error), "status_code": status_code}
 
 
 def _slice_streaming_output_meta_info(
@@ -963,9 +992,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 bucket_time_to_first_token=get_observability().bucket_time_to_first_token,
                 bucket_e2e_request_latency=get_observability().bucket_e2e_request_latency,
                 bucket_inter_token_latency=get_observability().bucket_inter_token_latency,
+                bucket_decode_throughput=get_observability().bucket_decode_throughput,
             )
+            self.arrival_tracker = ArrivalTracker(self.metrics_collector, labels)
 
+            set_media_observer(self.metrics_collector)
             start_cpu_monitor_thread("tokenizer")
+            set_write_delay_observer(self.metrics_collector.observe_write_delay)
 
         configure_gc_logging("Tokenizer Manager")
         self.soft_watchdog = Watchdog.create(
@@ -982,6 +1015,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.startup_time = startup_time
         if self.enable_metrics:
             self.metrics_collector.emit_startup_time(startup_time)
+
+    def record_startup_phase(self, phase: str, duration: float) -> None:
+        """Add a phase measured after the schedulers are ready (warmup)."""
+        if self.startup_time is not None:
+            self.startup_time[phase] = duration
+        if self.enable_metrics:
+            self.metrics_collector.emit_startup_phase(phase, duration)
+
+    def record_startup_ready(self) -> None:
+        """Export when the launcher process started and when the server
+        became ready, so time outside the engine's phases can be told apart."""
+        if not self.enable_metrics:
+            return
+        from sglang.srt.observability.startup_time import process_start_time
+
+        started = process_start_time()
+        if started is not None:
+            self.metrics_collector.emit_startup_timestamp("process_start", started)
+        self.metrics_collector.emit_startup_timestamp("ready", time.time())
 
     def init_positional_embeds_transport(self):
         self.positional_embeds_transport = PositionalEmbedsTransport(
@@ -1028,6 +1080,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Normalize the request
         obj.normalize_batch_and_arguments()
+        if isinstance(obj, GenerateReqInput) and obj.input_ids is not None:
+            self._validate_generation_input_ids(obj)
         self._set_default_priority(obj)
         if (
             isinstance(obj, GenerateReqInput)
@@ -1086,7 +1140,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         obj, request, request_states
                     ):
                         yield response
-        except BaseException:
+        except BaseException as e:
             # _init_req_state created a rid_to_state entry per (sub-)request up
             # front. The normal remover is the scheduler-response path
             # (_handle_batch_output), so a failure *before* a request reaches the
@@ -1094,7 +1148,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # request -- would otherwise leak those entries forever. Drop
             # undelivered states, but abort dispatched requests for scheduler-side
             # cleanup.
-            self._release_req_states_on_failure(request_states)
+            self._release_req_states_on_failure(request_states, e)
             raise
 
     def _detect_input_format(
@@ -1229,6 +1283,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         obj: Union[GenerateReqInput, EmbeddingReqInput],
     ):
         """Tokenize one request."""
+        req_state = self.rid_to_state.get(obj.rid) if isinstance(obj.rid, str) else None
+        if req_state is not None:
+            req_state.time_stats.tokenize_start_time = time.perf_counter()
         # Tokenize
         input_embeds = None
         input_text = obj.text
@@ -1327,6 +1384,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     self._normalize_mm_content_hashes(obj)
 
             mm_inputs = None
+            mm_start = time.perf_counter()
             mm_processor_input = (
                 input_ids
                 if self.mm_processor.prefer_tokenized_input and input_ids is not None
@@ -1374,6 +1432,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     max_req_input_len=self.max_req_input_len,
                 )
 
+            if req_state is not None:
+                req_state.time_stats.mm_preprocess_s += (
+                    time.perf_counter() - mm_start
+                )
             if mm_inputs and mm_inputs.input_ids is not None:
                 input_ids = mm_inputs.input_ids
             if mm_inputs and mm_inputs.token_type_ids is not None:
@@ -1727,6 +1789,58 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "logprob_start_len must be an integer >= -1, "
                 f"got {logprob_start_len!r}."
             )
+
+    def _validate_generation_input_ids(self, obj: GenerateReqInput) -> None:
+        # Normalization aligns each prompt with its own media. Check caller IDs
+        # before processing or request-state creation, without treating another
+        # batch item's media as permission to use a placeholder in this prompt.
+        # Read columns directly: obj[i] caches a child request and would freeze
+        # priority/trace metadata before the later setup populates it.
+        sequences = (obj.input_ids,) if obj.is_single else obj.input_ids
+        for index, input_ids in enumerate(sequences):
+            mm_token_ids = set()
+            if self.mm_processor is not None:
+                for modality, column in (
+                    (Modality.IMAGE, obj.image_data),
+                    (Modality.VIDEO, obj.video_data),
+                    (Modality.AUDIO, obj.audio_data),
+                ):
+                    data = column if obj.is_single else column[index]
+                    if has_valid_data(data):
+                        mm_token_ids.update(
+                            self.mm_processor.get_input_token_ids_for_data(
+                                modality, data
+                            )
+                        )
+            # The output vocabulary can differ (e.g. GLM-Image predicts vision
+            # tokens). Ordinary prompt IDs belong to the text embedding domain.
+            self._validate_input_ids_in_vocab(
+                input_ids,
+                self.model_config.hf_text_config.vocab_size,
+                mm_token_ids,
+            )
+
+    def _validate_input_ids_in_vocab(
+        self,
+        input_ids: Union[List[int], List[List[int]]],
+        vocab_size: int,
+        mm_token_ids: frozenset[int] | set[int] = frozenset(),
+    ) -> None:
+        # Empty prompts are resolved by request normalization/session history.
+        if not input_ids:
+            return
+        sequences = input_ids if isinstance(input_ids[0], list) else (input_ids,)
+        for sequence in sequences:
+            if any(
+                (token_id < 0 or token_id >= vocab_size)
+                and token_id not in mm_token_ids
+                for token_id in sequence
+            ):
+                raise ValueError(
+                    "input_ids contains out-of-vocabulary token IDs; "
+                    f"valid range is [0, {vocab_size}), apart from the active "
+                    "multimodal processor's placeholders for the supplied media."
+                )
 
     def _create_tokenized_object(
         self,
@@ -2813,6 +2927,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if threading.current_thread() is threading.main_thread():
             signal_handler = self.signal_handler_class(self)
             loop.add_signal_handler(signal.SIGTERM, signal_handler.sigterm_handler)
+            # Modal delivers stop events as a SIGTERM+SIGINT bundle; route
+            # SIGINT to the same graceful drain instead of asyncio's default
+            # KeyboardInterrupt, which would abort the drain.
+            loop.add_signal_handler(signal.SIGINT, signal_handler.sigterm_handler)
             # Update the signal handler for the process. It overrides the sigquit handler in the launch phase.
             loop.add_signal_handler(
                 signal.SIGQUIT, signal_handler.running_phase_sigquit_handler
@@ -2821,6 +2939,29 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.asyncio_tasks.add(
             loop.create_task(print_exception_wrapper(self.sigterm_watchdog))
         )
+        if envs.SGLANG_FIRST_TOKEN_TIMEOUT.get() > 0:
+            self.asyncio_tasks.add(
+                loop.create_task(print_exception_wrapper(self.first_token_watchdog))
+            )
+
+        # As upstream #29527: this loop also stamps request arrival, so its lag
+        # is wait before the arrival stamp, which TTFT cannot see.
+        if self.enable_metrics:
+            self.asyncio_tasks.add(
+                loop.create_task(print_exception_wrapper(self.watch_event_loop_lag))
+            )
+
+    async def watch_event_loop_lag(self, interval: float = 0.1):
+        """Sample how late this process's event loop wakes from a sleep: the
+        time it was busy and could not read new requests from their sockets."""
+        loop = asyncio.get_running_loop()
+        next_tick = loop.time() + interval
+        while True:
+            await asyncio.sleep(interval)
+            now = loop.time()
+            lag = now - next_tick
+            self.metrics_collector.observe_event_loop_lag(lag if lag > 0.0 else 0.0)
+            next_tick = now + interval
 
     async def handle_loop(self):
         """The event loop that handles requests"""
@@ -2849,6 +2990,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             customized_info = unwrap_from_pickle(recv_obj.customized_info)
         else:
             customized_info = None
+        detokenize_duration = (
+            recv_obj.detokenize_duration
+            if isinstance(recv_obj, BatchStrOutput)
+            else None
+        )
         pending_notify: dict[str, ReqState] = {}
         batch_notify_size = get_serving().batch_notify_size
         for i, rid in enumerate(recv_obj.rids):
@@ -2867,6 +3013,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # A late row of an aborted request whose rid was reused.
                 logger.warning(f"Received output for {rid=} before its request stats.")
                 continue
+
+            if detokenize_duration is not None:
+                state.time_stats.add_detokenize_duration(detokenize_duration)
 
             if (hook := self.canary_info_hook) is not None and isinstance(
                 recv_obj, (BatchStrOutput, BatchTokenIDOutput)
@@ -3110,6 +3259,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     self.convert_to_span_attrs(state, recv_obj, i, request_stats)
                     if state.time_stats.trace_ctx.tracing_enable
                     else None
+                )
+                state.time_stats.trace_ctx.trace_set_root_error(
+                    recv_obj.finished_reasons[i]
                 )
                 # Reuse the first batch's arrival time: a streaming request that
                 # finishes in its first output has no decode interval.
@@ -3574,10 +3726,52 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             ):
                 state.ttft_observed = True
                 state.last_completion_tokens = completion_tokens
+                ttft_s = state.time_stats.get_first_token_latency()
+                pt = getattr(state.time_stats, "phase_times", None)
+                if pt is not None and getattr(state.obj, "stream", False):
+                    # For the first-token write delay (http_timing.on_response_write).
+                    pt.setdefault("first_token_time", state.time_stats.first_token_time)
                 self.metrics_collector.observe_time_to_first_token(
                     labels,
-                    state.time_stats.get_first_token_latency(),
+                    ttft_s,
                     stream=getattr(state.obj, "stream", False),
+                )
+                phases = ttft_phases(
+                    state.time_stats,
+                    scheduler_phase_view(request_stats.time_stats),
+                    state.time_stats.first_token_time,
+                )
+                self.metrics_collector.observe_ttft_phases(labels, phases)
+                # Breakdown metrics are diagnostics: never let them take down the server.
+                try:
+                    state.ttft_parts = ttft_breakdown(phases, ttft_s)
+                    prompt_counts = self._breakdown_prompt_counts(request_stats)
+                    self.metrics_collector.observe_breakdown(
+                        labels, "ttft", ttft_s, state.ttft_parts, prompt_counts
+                    )
+                    queue = queue_breakdown(phases)
+                    if queue is not None:
+                        self.metrics_collector.observe_breakdown(
+                            labels, "queue", sum(queue.values()), queue, prompt_counts
+                        )
+                except Exception:
+                    state.ttft_parts = None
+                    logger.exception("request breakdown metrics failed; skipping")
+            elif (
+                finish_type == "abort"
+                and self.disaggregation_mode != DisaggregationMode.PREFILL
+            ):
+                # Aborted before its first token: a phase ends when its end
+                # timestamp exists, so record those (queue ends at the first
+                # forward) and omit the ones that never finished. Dropping the
+                # whole request would bias queue and prefill low.
+                self.metrics_collector.observe_ttft_phases(
+                    labels,
+                    ttft_phases(
+                        state.time_stats,
+                        scheduler_phase_view(request_stats.time_stats),
+                        0.0,
+                    ),
                 )
         else:
             num_new_tokens = completion_tokens - state.last_completion_tokens
@@ -3593,6 +3787,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 state.last_completion_tokens = completion_tokens
 
         if state.finished:
+            pt = getattr(state.time_stats, "phase_times", None)
+            if pt is not None:
+                # Batched sub-requests share pt; the response ends after the last.
+                pt["finished_time"] = max(
+                    pt.get("finished_time", 0.0), state.time_stats.finished_time
+                )
             spec_verify_ct = (
                 recv_obj.spec_verify_ct[i]
                 if hasattr(recv_obj, "spec_verify_ct")
@@ -3610,6 +3810,57 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 else None
             )
 
+            if (
+                self.disaggregation_mode != DisaggregationMode.PREFILL
+                and finish_reason.get("type") in ("stop", "length")
+                and request_stats.time_stats is not None
+            ):
+                sched_stats = scheduler_phase_view(request_stats.time_stats)
+                phases = decode_phases(state.time_stats, sched_stats)
+                if phases is not None:
+                    self.metrics_collector.observe_decode_phases(
+                        labels,
+                        phases,
+                        sched_stats.decode_iters,
+                        sched_stats.retract_count,
+                    )
+                # A request that finished without a decode pass still belongs in the
+                # E2E breakdown, with no decode time.
+                bp = (
+                    phases if phases is not None else no_decode_phases(state.time_stats)
+                )
+                # Breakdown metrics are diagnostics: never let them take down the server.
+                try:
+                    counts = dict(
+                        self._breakdown_prompt_counts(request_stats),
+                        output_tokens=completion_tokens,
+                        decode_passes=sched_stats.decode_iters,
+                        **decode_cause_counts(
+                            sched_stats, self._request_has_grammar(state.obj)
+                        ),
+                    )
+                    # Not a part: excluded from part sums on the dashboard.
+                    gap = {"longest_gap": getattr(sched_stats, "longest_gap_s", 0.0)}
+                    self.metrics_collector.observe_breakdown(
+                        labels,
+                        "decode",
+                        bp["wall"],
+                        {k: v for k, v in bp.items() if k != "wall"},
+                        counts,
+                        extra_seconds=gap,
+                    )
+                    if state.ttft_parts is not None:
+                        self.metrics_collector.observe_breakdown(
+                            labels,
+                            "e2e",
+                            state.time_stats.get_e2e_latency(),
+                            e2e_breakdown(state.ttft_parts, bp),
+                            counts,
+                            extra_seconds=gap,
+                        )
+                except Exception:
+                    logger.exception("request breakdown metrics failed; skipping")
+
             self.metrics_collector.observe_one_finished_request(
                 labels,
                 request_stats.prompt_tokens,
@@ -3621,7 +3872,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 spec_verify_ct=spec_verify_ct,
                 is_streaming=getattr(state.obj, "stream", False),
                 time_per_output_token=time_per_output_token,
+                decode_throughput=state.time_stats.get_decode_throughput(
+                    completion_tokens
+                ),
             )
+
+    @staticmethod
+    def _breakdown_prompt_counts(request_stats: RequestOutputStats) -> Dict[str, int]:
+        return {
+            "prompt_tokens": request_stats.prompt_tokens,
+            "cached_tokens": request_stats.cached_tokens,
+        }
 
     def dump_requests(self, state: ReqState, out_dict: dict):
         if self.dump_requests_exclude_meta_keys and isinstance(
@@ -3790,6 +4051,56 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "No live scheduler processes found; skipping py-spy and CUDA coredump."
                 )
 
+    async def first_token_watchdog(self):
+        timeout = envs.SGLANG_FIRST_TOKEN_TIMEOUT.get()
+        grace = 30.0
+        aborted: Dict[str, float] = {}
+        while True:
+            await asyncio.sleep(min(15.0, timeout / 4))
+            now = time.perf_counter()
+            for rid in [rid for rid in aborted if rid not in self.rid_to_state]:
+                del aborted[rid]
+            for rid, state in list(self.rid_to_state.items()):
+                created = state.time_stats.created_time
+                if (
+                    state.finished
+                    or state.output_ids
+                    or state.time_stats.first_token_time
+                    or not created
+                    or rid.startswith(HEALTH_CHECK_RID_PREFIX)
+                    or now - created < timeout
+                ):
+                    continue
+                reason = {
+                    "type": "abort",
+                    "message": f"No output within {timeout:.0f}s",
+                    "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
+                }
+                if rid not in aborted:
+                    aborted[rid] = now
+                    logger.error(
+                        "First-token watchdog: rid=%s has no output after %.0fs, aborting",
+                        rid,
+                        now - created,
+                    )
+                    state.abort_sent = True
+                    self._dispatch_to_scheduler(
+                        AbortReq(
+                            rid=rid,
+                            abort_message=reason["message"],
+                            finished_reason=reason,
+                        )
+                    )
+                elif (
+                    now - aborted[rid] >= grace and self.rid_to_state.get(rid) is state
+                ):
+                    logger.error(
+                        "First-token watchdog: rid=%s abort was not acknowledged in %.0fs, finishing it",
+                        rid,
+                        grace,
+                    )
+                    self._handle_abort_req(AbortReq(rid=rid, finished_reason=reason))
+
     async def sigterm_watchdog(self):
         while not self.gracefully_exit:
             await asyncio.sleep(5)
@@ -3876,7 +4187,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
             return
         state.finished = True
-        state.time_stats.set_finished_time()
 
         abort_message = recv_obj.abort_message or "Abort in waiting queue"
         finish_reason = {
@@ -3885,6 +4195,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         }
         if recv_obj.finished_reason:
             finish_reason = recv_obj.finished_reason
+        state.time_stats.trace_ctx.trace_set_root_error(finish_reason)
+        state.time_stats.set_finished_time()
         meta_info = {
             "id": recv_obj.rid,
             "finish_reason": finish_reason,
@@ -4157,16 +4469,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if self.enable_trace:
                 time_stats.init_trace_ctx(rid, bootstrap_room, external_trace_header)
             time_stats.set_created_time(created_time)
+            if self.enable_metrics:
+                self.arrival_tracker.on_arrival(time_stats.created_time)
+            time_stats.phase_times = getattr(sub_obj, "phase_times", None)
             new_states[rid] = state
 
         self.rid_to_state.update(new_states)
 
-    def _release_req_states_on_failure(self, request_states: Dict[str, ReqState]):
+    def _release_req_states_on_failure(
+        self, request_states: Dict[str, ReqState], error: BaseException
+    ):
         """Release rid_to_state entries created for a failed handler.
 
-        Undelivered states are removed locally. Dispatched requests are aborted
-        and retained until the scheduler response removes them.
+        Undelivered states are removed locally, ending their traces with the
+        status *error* gets. Dispatched requests are aborted and retained until
+        the scheduler response removes them.
         """
+        finish_reason = _handler_failure_finish_reason(error)
         for rid, state in request_states.items():
             current_state = self.rid_to_state.get(rid)
             if current_state is not None:
@@ -4183,6 +4502,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 else:
                     del self.rid_to_state[rid]
                     self._release_lora_once(state)
+                    state.time_stats.trace_ctx.trace_set_root_error(finish_reason)
+                    state.time_stats.set_finished_time()
             dispatch_ready = self.encoder_dispatch_ready.pop(rid, None)
             if dispatch_ready is not None:
                 dispatch_ready.set()
@@ -4354,7 +4675,7 @@ async def print_exception_wrapper(func):
     try:
         await func()
     except Exception:
-        logger.error(f"TokenizerManager hit an exception: {traceback.format_exc()}")
+        logger.error(f"TokenizerManager hit an exception: {format_exception_traceback()}")
         if hasattr(func, "__self__") and isinstance(func.__self__, TokenizerManager):
             func.__self__.dump_requests_before_crash()
         kill_process_tree(os.getpid(), include_parent=True)
@@ -4381,6 +4702,11 @@ class SignalHandler:
         logger.warning(
             f"SIGTERM received. {signum=} {frame=}. Draining requests and shutting down..."
         )
+        # Child exits during a drain are expected; stop the watchdog so it
+        # does not escalate them to SIGQUIT and kill in-flight requests
+        # before exit_grace_period can run.
+        if self.tokenizer_manager._subprocess_watchdog is not None:
+            self.tokenizer_manager._subprocess_watchdog.stop()
         self.tokenizer_manager.gracefully_exit = True
 
     def running_phase_sigquit_handler(self, signum=None, frame=None):

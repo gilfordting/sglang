@@ -27,6 +27,7 @@ import msgspec
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.observability.request_phases import BREAKDOWN_BAND_EDGES_S, band_label
 from sglang.srt.observability.scheduler_stage_metrics import (
     FORWARD_OVERLAP_CATEGORIES,
     FORWARD_OVERLAP_NONE,
@@ -788,6 +789,8 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             labelnames=list(labels.keys()) + ["mode"],
         )
 
+        self._init_engine_signal_metrics(labels, Counter, Histogram)
+
         # =================================================================
         # LoRA pool metrics (only created when LoRA is enabled)
         # =================================================================
@@ -1137,6 +1140,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             self.scheduler_stage_seconds_total.labels(
                 **labels, category=category, forward_overlap=FORWARD_OVERLAP_NONE
             )
+        self._init_request_phase_metrics(labels, Counter, Histogram)
         self.estimated_flops_per_gpu_total = Counter(
             name="sglang:estimated_flops_per_gpu_total",
             documentation=(
@@ -1585,6 +1589,72 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             num_retracted_output_tokens
         )
 
+    def _init_request_phase_metrics(self, labels, Counter, Histogram) -> None:
+        """Series that explain decode phases (observability/request_phases.py)."""
+        self.prefill_stall_passes_total = Counter(
+            name="sglang:prefill_stall_passes_total",
+            documentation="Prefill passes that ran while requests were decoding.",
+            labelnames=labels.keys(),
+        )
+        self.prefill_stall_seconds_total = Counter(
+            name="sglang:prefill_stall_seconds_total",
+            documentation="Wall seconds of prefill passes that ran while requests were decoding.",
+            labelnames=labels.keys(),
+        )
+        self.prefill_stall_req_seconds_total = Counter(
+            name="sglang:prefill_stall_req_seconds_total",
+            documentation=(
+                "Sum over stalling prefill passes of decoding requests x wall seconds: "
+                "total prefill interruption time seen by decoding requests."
+            ),
+            labelnames=labels.keys(),
+        )
+        self.decode_interval_seconds = Histogram(
+            name="sglang:decode_interval_seconds",
+            documentation=(
+                "Wall time between consecutive decode passes, by what ran in between: "
+                "clean (nothing), prefill, other."
+            ),
+            labelnames=list(labels.keys()) + ["cause"],
+            buckets=[
+                0.002,
+                0.005,
+                0.01,
+                0.015,
+                0.02,
+                0.03,
+                0.05,
+                0.075,
+                0.1,
+                0.2,
+                0.5,
+                1,
+                2,
+                5,
+            ],
+        )
+        self.decode_interval_req_seconds_total = Counter(
+            name="sglang:decode_interval_req_seconds_total",
+            documentation=(
+                "Decode-pass interval x requests in the later pass, by cause: "
+                "the request-weighted ITL split."
+            ),
+            labelnames=list(labels.keys()) + ["cause"],
+        )
+
+    def increment_prefill_stall(self, seconds: float, decoding_reqs: int) -> None:
+        self.prefill_stall_passes_total.labels(**self.labels).inc()
+        self.prefill_stall_seconds_total.labels(**self.labels).inc(seconds)
+        self.prefill_stall_req_seconds_total.labels(**self.labels).inc(
+            seconds * decoding_reqs
+        )
+
+    def observe_decode_interval(self, cause: str, seconds: float, n: int) -> None:
+        self.decode_interval_seconds.labels(**self.labels, cause=cause).observe(seconds)
+        self.decode_interval_req_seconds_total.labels(**self.labels, cause=cause).inc(
+            seconds * n
+        )
+
     def increment_decode_cuda_graph_pass(self, value: bool) -> None:
         mode = "decode_cuda_graph" if value else "decode_none"
         self.cuda_graph_passes_total.labels(**self.labels, mode=mode).inc(1)
@@ -1656,15 +1726,87 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                     **self.labels, mode=mode
                 ).inc(delta)
 
+    def _init_engine_signal_metrics(self, labels, Counter, Histogram) -> None:
+        """Batch shape and forward-pass counters (observability/engine_signals.py)."""
+        _batch_buckets = [1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512]
+        self.decode_batch_size = Histogram(
+            name="sglang:decode_batch_size",
+            documentation="Requests in each decode pass; _sum/_count is the pass-weighted mean.",
+            labelnames=labels.keys(),
+            buckets=_batch_buckets,
+        )
+        self.prefill_batch_reqs = Histogram(
+            name="sglang:prefill_batch_reqs",
+            documentation="Requests in each prefill (extend) pass.",
+            labelnames=labels.keys(),
+            buckets=_batch_buckets,
+        )
+        _token_buckets = [64, 256, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072]
+        self.prefill_batch_new_tokens = Histogram(
+            name="sglang:prefill_batch_new_tokens",
+            documentation="Uncached tokens computed in each prefill pass.",
+            labelnames=labels.keys(),
+            buckets=_token_buckets,
+        )
+        self.prefill_batch_cached_tokens = Histogram(
+            name="sglang:prefill_batch_cached_tokens",
+            documentation="Cached prefix tokens of the requests in each prefill pass.",
+            labelnames=labels.keys(),
+            buckets=[0] + _token_buckets + [262144, 524288, 1048576],
+        )
+        self.prefill_batch_decoding_reqs = Histogram(
+            name="sglang:prefill_batch_decoding_reqs",
+            documentation="Decoding requests stalled by each prefill pass (0 = no stall).",
+            labelnames=labels.keys(),
+            buckets=[0] + _batch_buckets,
+        )
+        self.forward_execution_req_seconds_total = Counter(
+            name="sglang:forward_execution_req_seconds_total",
+            documentation=(
+                "Sum over timed forward passes of requests in the batch x GPU seconds. "
+                "Divided by forward_execution_seconds_total: time-weighted mean batch size."
+            ),
+            labelnames=list(labels.keys()) + ["category"],
+        )
+        self.forward_cpu_launch_seconds_total = Counter(
+            name="sglang:forward_cpu_launch_seconds_total",
+            documentation=(
+                "CPU wall seconds spent inside timed forward regions (issuing work). "
+                "Near forward_execution_seconds_total means the GPU waited on launches."
+            ),
+            labelnames=list(labels.keys()) + ["category"],
+        )
+
+    def observe_decode_batch_size(self, n: int) -> None:
+        self.decode_batch_size.labels(**self.labels).observe(n)
+
+    def observe_prefill_batch(
+        self, num_reqs: int, new_tokens: int, cached_tokens: int, decoding_reqs: int
+    ) -> None:
+        self.prefill_batch_reqs.labels(**self.labels).observe(num_reqs)
+        self.prefill_batch_new_tokens.labels(**self.labels).observe(new_tokens)
+        self.prefill_batch_cached_tokens.labels(**self.labels).observe(cached_tokens)
+        self.prefill_batch_decoding_reqs.labels(**self.labels).observe(decoding_reqs)
+
     def increment_forward_execution_seconds(
         self,
         category: str,
         t: float,
         dp_cooperation_info: Optional[DPCooperationInfo] = None,
+        num_reqs: Optional[int] = None,
+        cpu_launch_s: Optional[float] = None,
     ):
         self.forward_execution_seconds_total.labels(
             **self.labels, category=category
         ).inc(t)
+        if num_reqs is not None:
+            self.forward_execution_req_seconds_total.labels(
+                **self.labels, category=category
+            ).inc(num_reqs * t)
+        if cpu_launch_s is not None:
+            self.forward_cpu_launch_seconds_total.labels(
+                **self.labels, category=category
+            ).inc(cpu_launch_s)
         if dp_cooperation_info is not None:
             self.dp_cooperation_forward_execution_seconds_total.labels(
                 **self.labels,
@@ -1906,6 +2048,7 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
         bucket_time_to_first_token: Optional[List[float]] = None,
         bucket_inter_token_latency: Optional[List[float]] = None,
         bucket_e2e_request_latency: Optional[List[float]] = None,
+        bucket_decode_throughput: Optional[List[float]] = None,
     ) -> None:
         # We need to import prometheus_client after setting the env variable `PROMETHEUS_MULTIPROC_DIR`
         from prometheus_client import Counter as _PromCounter
@@ -1930,6 +2073,13 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
             labelnames=[*labels.keys(), "phase"],
             multiprocess_mode="mostrecent",
         )
+        self.startup_timestamp_seconds = Gauge(
+            name="sglang:startup_timestamp_seconds",
+            documentation="When a startup event happened, in Unix seconds: "
+            "process_start (the launcher process) and ready (after warmup).",
+            labelnames=[*labels.keys(), "event"],
+            multiprocess_mode="mostrecent",
+        )
 
         self.prompt_tokens_total = Counter(
             name="sglang:prompt_tokens_total",
@@ -1946,6 +2096,8 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
             documentation="Number of speculative decoding verification calls.",
             labelnames=labels.keys(),
         )
+
+        self._init_media_metrics(labels, Counter, Histogram)
 
         default_bucket_prompt_tokens = [
             100,
@@ -2041,6 +2193,8 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
             labelnames=labels.keys(),
         )
 
+        self._init_arrival_metrics(labels, Counter, Histogram)
+
         if bucket_time_to_first_token is None:
             bucket_time_to_first_token = [
                 0.1,
@@ -2116,6 +2270,36 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
                 8.000,
             ]
 
+        if bucket_decode_throughput is None:
+            bucket_decode_throughput = [
+                1,
+                2,
+                5,
+                10,
+                15,
+                20,
+                25,
+                30,
+                40,
+                50,
+                60,
+                80,
+                100,
+                125,
+                150,
+                200,
+                250,
+                300,
+                400,
+                500,
+                750,
+                1000,
+                1500,
+                2000,
+                3000,
+                5000,
+            ]
+
         self.histogram_time_to_first_token = Histogram(
             name="sglang:time_to_first_token_seconds",
             documentation="Histogram of time to first token in seconds.",
@@ -2150,23 +2334,37 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
             buckets=bucket_e2e_request_latency,
         )
 
+        self.histogram_decode_throughput = Histogram(
+            name="sglang:decode_throughput",
+            documentation="Histogram of per-request decode throughput in tokens per second.",
+            labelnames=list(labels.keys()) + ["is_streaming"],
+            buckets=bucket_decode_throughput,
+        )
+
+        self._init_request_phase_metrics(labels, Counter, Histogram)
+        self._init_request_breakdown_metrics(labels, Counter)
+        self._init_http_timing_metrics(labels, Histogram)
+
     def emit_startup_time(self, startup_time: Mapping[str, Any]) -> None:
-        for phase in (
-            "load_weight",
-            "kv_cache_allocation",
-            "scheduler_e2e",
-            "tokenizer_e2e",
-        ):
-            self.startup_time_seconds.labels(
-                **self.labels,
-                phase=phase,
-            ).set(float(startup_time[phase]))
+        for phase, duration in startup_time.items():
+            if phase != "cuda_graph":
+                self.emit_startup_phase(phase, duration)
 
         for phase, duration in startup_time["cuda_graph"].items():
             self.startup_cuda_graph_time_seconds.labels(
                 **self.labels,
                 phase=phase,
             ).set(float(duration))
+
+    def emit_startup_phase(self, phase: str, duration: float) -> None:
+        self.startup_time_seconds.labels(**self.labels, phase=phase).set(
+            float(duration)
+        )
+
+    def emit_startup_timestamp(self, event: str, at: float) -> None:
+        self.startup_timestamp_seconds.labels(**self.labels, event=event).set(
+            float(at)
+        )
 
     def observe_one_finished_request(
         self,
@@ -2180,6 +2378,7 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
         spec_verify_ct: int = 0,
         is_streaming: bool = False,
         time_per_output_token: Optional[float] = None,
+        decode_throughput: Optional[float] = None,
     ):
         stream_labels = {
             **labels,
@@ -2222,6 +2421,10 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
             self.histogram_request_time_per_output_token.labels(
                 **stream_labels
             ).observe(float(time_per_output_token))
+        if decode_throughput is not None and decode_throughput > 0.0:
+            self.histogram_decode_throughput.labels(**stream_labels).observe(
+                float(decode_throughput)
+            )
         self.prompt_tokens_histogram.labels(**labels).observe(float(prompt_tokens))
         self.uncached_prompt_tokens_histogram.labels(**labels).observe(
             float(prompt_tokens - cached_tokens)
@@ -2230,12 +2433,170 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
             float(generation_tokens)
         )
 
+    def _init_arrival_metrics(self, labels, Counter, Histogram) -> None:
+        """Arrival stream burstiness (observability/engine_signals.py)."""
+        self.request_interarrival_seconds = Histogram(
+            name="sglang:request_interarrival_seconds",
+            documentation="Time between consecutive request arrivals at this server.",
+            labelnames=list(labels.keys()),
+            buckets=[
+                0.001,
+                0.005,
+                0.01,
+                0.025,
+                0.05,
+                0.1,
+                0.25,
+                0.5,
+                1,
+                2,
+                5,
+                10,
+                30,
+                60,
+            ],
+        )
+        self.request_interarrival_squared_seconds_total = Counter(
+            name="sglang:request_interarrival_squared_seconds_total",
+            documentation="Sum of squared inter-arrival times (for the exact CV^2).",
+            labelnames=list(labels.keys()),
+        )
+        self.request_arrivals_per_second = Histogram(
+            name="sglang:request_arrivals_per_second",
+            documentation="Arrivals in each one-second window, empty windows included.",
+            labelnames=list(labels.keys()),
+            buckets=[0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 64, 128],
+        )
+        self.request_arrivals_per_second_squared_total = Counter(
+            name="sglang:request_arrivals_per_second_squared_total",
+            documentation="Sum of squared per-second arrival counts (for the index of dispersion).",
+            labelnames=list(labels.keys()),
+        )
+
+    def observe_interarrival(self, labels: Dict[str, str], seconds: float):
+        self.request_interarrival_seconds.labels(**labels).observe(seconds)
+        self.request_interarrival_squared_seconds_total.labels(**labels).inc(
+            seconds * seconds
+        )
+
+    def observe_arrivals_per_second(self, labels: Dict[str, str], count: int):
+        self.request_arrivals_per_second.labels(**labels).observe(count)
+        if count:
+            self.request_arrivals_per_second_squared_total.labels(**labels).inc(
+                count * count
+            )
+
     def observe_time_to_first_token(
         self, labels: Dict[str, str], value: float, *, stream: bool
     ):
         self.histogram_time_to_first_token.labels(
             **labels, is_streaming="true" if stream else "false"
         ).observe(value)
+
+    def _init_media_metrics(self, labels, Counter, Histogram) -> None:
+        """Multimodal media series (observability/media_metrics.py)."""
+        media_seconds = [
+            0.001,
+            0.005,
+            0.01,
+            0.025,
+            0.05,
+            0.1,
+            0.25,
+            0.5,
+            1,
+            2.5,
+            5,
+            10,
+            30,
+        ]
+        self.mm_items_total = Counter(
+            name="sglang:mm_items_total",
+            documentation=(
+                "Multimodal items loaded, by modality (image, video, audio) and source "
+                "(url, data_uri, base64, file, bytes, object)."
+            ),
+            labelnames=list(labels.keys()) + ["modality", "source"],
+        )
+        self.mm_item_bytes = Histogram(
+            name="sglang:mm_item_bytes",
+            documentation=(
+                "Encoded size of each multimodal item: downloaded bytes for URLs, "
+                "decoded size of base64 and data URIs."
+            ),
+            labelnames=list(labels.keys()) + ["modality", "source"],
+            buckets=[
+                1e3,
+                1e4,
+                5e4,
+                1e5,
+                2.5e5,
+                5e5,
+                1e6,
+                2.5e6,
+                5e6,
+                1e7,
+                2.5e7,
+                5e7,
+                1e8,
+            ],
+        )
+        self.mm_item_load_seconds = Histogram(
+            name="sglang:mm_item_load_seconds",
+            documentation=(
+                "Time to load one multimodal item: fetch plus image decode, or fetch "
+                "plus container open for video (frames: sglang:mm_video_decode_seconds)."
+            ),
+            labelnames=list(labels.keys()) + ["modality", "source"],
+            buckets=media_seconds,
+        )
+        self.mm_fetch_seconds = Histogram(
+            name="sglang:mm_fetch_seconds",
+            documentation="Time to download one media URL.",
+            labelnames=list(labels.keys()),
+            buckets=media_seconds,
+        )
+        self.mm_fetch_bytes_total = Counter(
+            name="sglang:mm_fetch_bytes_total",
+            documentation="Bytes downloaded from media URLs.",
+            labelnames=list(labels.keys()),
+        )
+        self.mm_video_frames = Histogram(
+            name="sglang:mm_video_frames",
+            documentation="Frames sampled and decoded per video.",
+            labelnames=list(labels.keys()),
+            buckets=[1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024],
+        )
+        self.mm_video_duration_seconds = Histogram(
+            name="sglang:mm_video_duration_seconds",
+            documentation="Duration of each video.",
+            labelnames=list(labels.keys()),
+            buckets=[1, 5, 10, 30, 60, 120, 300, 600, 1800, 3600],
+        )
+        self.mm_video_decode_seconds = Histogram(
+            name="sglang:mm_video_decode_seconds",
+            documentation="Time to decode and resize one video's sampled frames.",
+            labelnames=list(labels.keys()),
+            buckets=media_seconds,
+        )
+
+    def observe_media_item(
+        self, modality: str, source: str, nbytes: Optional[int], seconds: float
+    ):
+        labels = {**self.labels, "modality": modality, "source": source}
+        self.mm_items_total.labels(**labels).inc()
+        self.mm_item_load_seconds.labels(**labels).observe(seconds)
+        if nbytes is not None:
+            self.mm_item_bytes.labels(**labels).observe(nbytes)
+
+    def observe_media_fetch(self, nbytes: int, seconds: float):
+        self.mm_fetch_seconds.labels(**self.labels).observe(seconds)
+        self.mm_fetch_bytes_total.labels(**self.labels).inc(nbytes)
+
+    def observe_video_decode(self, frames: int, duration_s: float, seconds: float):
+        self.mm_video_frames.labels(**self.labels).observe(frames)
+        self.mm_video_duration_seconds.labels(**self.labels).observe(duration_s)
+        self.mm_video_decode_seconds.labels(**self.labels).observe(seconds)
 
     def observe_inter_token_latency(
         self, labels: Dict[str, str], internval: float, num_new_tokens: int
@@ -2263,6 +2624,199 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
 
     def observe_one_aborted_request(self, labels: Dict[str, str]):
         self.num_aborted_requests_total.labels(**labels).inc(1)
+
+    def _init_request_phase_metrics(self, labels, Counter, Histogram) -> None:
+        """Per-request TTFT and decode phases (observability/request_phases.py)."""
+        self.request_ttft_phase_seconds = Histogram(
+            name="sglang:request_ttft_phase_seconds",
+            documentation="Per-request time to first token, split by phase.",
+            labelnames=list(labels.keys()) + ["phase"],
+            buckets=[
+                0.0005,
+                0.001,
+                0.0025,
+                0.005,
+                0.01,
+                0.025,
+                0.05,
+                0.1,
+                0.25,
+                0.5,
+                1,
+                2.5,
+                5,
+                10,
+                30,
+                60,
+                120,
+            ],
+        )
+        self.request_decode_phase_seconds = Histogram(
+            name="sglang:request_decode_phase_seconds",
+            documentation=(
+                "Per-request decode phase (first output to finish), split into own "
+                "decode iterations, prefill interruptions, retraction and other."
+            ),
+            labelnames=list(labels.keys()) + ["phase"],
+            buckets=[
+                0.005,
+                0.01,
+                0.025,
+                0.05,
+                0.1,
+                0.25,
+                0.5,
+                1,
+                2.5,
+                5,
+                10,
+                20,
+                40,
+                80,
+                160,
+                320,
+                640,
+            ],
+        )
+        self.request_decode_iterations_total = Counter(
+            name="sglang:request_decode_iterations_total",
+            documentation="Decode passes over finished requests (per request: / request count).",
+            labelnames=list(labels.keys()),
+        )
+        self.request_retractions_total = Counter(
+            name="sglang:request_retractions_total",
+            documentation="Retractions over finished requests.",
+            labelnames=list(labels.keys()),
+        )
+
+    def observe_ttft_phases(self, labels: Dict[str, str], phases: Dict[str, float]):
+        for phase, seconds in phases.items():
+            self.request_ttft_phase_seconds.labels(**labels, phase=phase).observe(
+                seconds
+            )
+
+    def observe_decode_phases(
+        self,
+        labels: Dict[str, str],
+        phases: Dict[str, float],
+        decode_iters: int,
+        retractions: int,
+    ):
+        for phase, seconds in phases.items():
+            self.request_decode_phase_seconds.labels(**labels, phase=phase).observe(
+                seconds
+            )
+        self.request_decode_iterations_total.labels(**labels).inc(decode_iters)
+        if retractions:
+            self.request_retractions_total.labels(**labels).inc(retractions)
+
+    def _init_request_breakdown_metrics(self, labels, Counter) -> None:
+        """Breakdown bands (observability/request_phases.py)."""
+        band = list(labels.keys()) + ["total", "band"]
+        self.request_breakdown_requests_total = Counter(
+            name="sglang:request_breakdown_requests_total",
+            documentation=(
+                "Requests by breakdown total (e2e, ttft, queue, decode) and the band "
+                "that total fell in."
+            ),
+            labelnames=band,
+        )
+        self.request_breakdown_seconds_total = Counter(
+            name="sglang:request_breakdown_seconds_total",
+            documentation=(
+                "Seconds per part (part=total is the total itself) of requests in "
+                "each breakdown band (per request: / request_breakdown_requests_total)."
+            ),
+            labelnames=band + ["part"],
+        )
+        self.request_breakdown_counts_total = Counter(
+            name="sglang:request_breakdown_counts_total",
+            documentation=(
+                "Prompt, cached and output tokens and decode passes of requests in "
+                "each breakdown band."
+            ),
+            labelnames=band + ["kind"],
+        )
+
+    def _init_http_timing_metrics(self, labels, Histogram) -> None:
+        """Event loop lag and response write delay (observability/http_timing.py)."""
+        # As upstream #29527 (same name and buckets).
+        self.histogram_event_loop_lag = Histogram(
+            name="sglang:event_loop_lag_seconds",
+            documentation="Histogram of tokenizer-process asyncio event loop scheduling lag in seconds.",
+            labelnames=labels.keys(),
+            buckets=[
+                0.0005,
+                0.001,
+                0.0025,
+                0.005,
+                0.01,
+                0.025,
+                0.05,
+                0.1,
+                0.25,
+                0.5,
+                1.0,
+                2.5,
+                5.0,
+                10.0,
+            ],
+        )
+        self.request_write_delay_seconds = Histogram(
+            name="sglang:request_write_delay_seconds",
+            documentation=(
+                "From the engine's first-token (streaming) or finish stamp, where TTFT and "
+                "E2E end, to the response body write carrying it: time not in those totals."
+            ),
+            labelnames=list(labels.keys()) + ["stage"],
+            buckets=[
+                0.0005,
+                0.001,
+                0.0025,
+                0.005,
+                0.01,
+                0.025,
+                0.05,
+                0.1,
+                0.25,
+                0.5,
+                1,
+                2.5,
+                5,
+                10,
+            ],
+        )
+
+    def observe_event_loop_lag(self, lag: float):
+        self.histogram_event_loop_lag.labels(**self.labels).observe(lag)
+
+    def observe_write_delay(self, stage: str, seconds: float):
+        self.request_write_delay_seconds.labels(**self.labels, stage=stage).observe(
+            seconds
+        )
+
+    def observe_breakdown(
+        self,
+        labels: Dict[str, str],
+        total: str,
+        total_s: float,
+        parts: Dict[str, float],
+        counts: Optional[Dict[str, int]] = None,
+        extra_seconds: Optional[Dict[str, float]] = None,
+    ):
+        """extra_seconds: per-request seconds that are not parts of the total."""
+        key = dict(
+            labels, total=total, band=band_label(total_s, BREAKDOWN_BAND_EDGES_S[total])
+        )
+        self.request_breakdown_requests_total.labels(**key).inc()
+        self.request_breakdown_seconds_total.labels(**key, part="total").inc(total_s)
+        for part, seconds in parts.items():
+            self.request_breakdown_seconds_total.labels(**key, part=part).inc(seconds)
+        for name, seconds in (extra_seconds or {}).items():
+            self.request_breakdown_seconds_total.labels(**key, part=name).inc(seconds)
+        for kind, n in (counts or {}).items():
+            if n:
+                self.request_breakdown_counts_total.labels(**key, kind=kind).inc(n)
 
 
 @dataclass

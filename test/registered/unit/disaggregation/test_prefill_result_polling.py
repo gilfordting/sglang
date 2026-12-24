@@ -172,8 +172,10 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.admission_attempts = []
         self.chunk_processes = Counter()
         self.result_processes = Counter()
+        self.engine_signals = None
         self.depths = []
         self.scheduler_stage_metrics = None
+        self.phase_accountant = None
         self.disaggregation_mode = DisaggregationMode.PREFILL
         self.spec_algorithm = SpeculativeAlgorithm.NONE
         self.is_generation = True

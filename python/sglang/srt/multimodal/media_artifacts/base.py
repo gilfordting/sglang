@@ -24,6 +24,7 @@ media, a prompt-specific ``MultimodalDataItem``, or a ViT embedding-cache entry.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Optional, Protocol, runtime_checkable
@@ -43,6 +44,10 @@ from sglang.srt.multimodal.cache import (
 )
 from sglang.srt.multimodal.media_io import CLIENT_MEDIA_EXCEPTIONS, load_image
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.observability.media_metrics import (
+    begin_media_item,
+    observe_media_item,
+)
 
 
 @runtime_checkable
@@ -176,7 +181,14 @@ class MediaArtifactCacheMixin:
             raise NotImplementedError(
                 f"{modality.name.lower()} artifact identity requires a model adapter"
             )
-        return snapshot_media(source)
+        # The preprocess cache path never calls _load_single_item, so each item is
+        # counted here: its load time is the fetch and the content hash; decoding a
+        # cache miss is part of the mm_preprocess phase.
+        begin_media_item()
+        start = time.perf_counter()
+        snapshot = snapshot_media(source)
+        observe_media_item(modality.name.lower(), source, time.perf_counter() - start)
+        return snapshot
 
     def prepare_artifact_batch(
         self, entries: Sequence[MediaArtifactInput]

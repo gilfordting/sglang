@@ -2514,6 +2514,143 @@ class ServingChatTestCase(CustomTestCase):
         kwargs = self.tm.tokenizer.apply_chat_template.call_args.kwargs
         self.assertEqual(kwargs["tools"], expected_tools)
 
+    def _tool_call_text(self, *calls):
+        self.chat.tool_call_parser = "glm47"
+        return "".join(
+            f"<tool_call>{name}<arg_key>city</arg_key>"
+            f"<arg_value>{city}</arg_value></tool_call>"
+            for name, city in calls
+        )
+
+    def _two_weather_calls(self):
+        return self._tool_call_text(("get_weather", "Paris"), ("get_weather", "Tokyo"))
+
+    def _weather_request(self, **extra):
+        return ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Weather in Paris and Tokyo?"}],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}},
+                        },
+                    },
+                }
+            ],
+            **extra,
+        )
+
+    def _complete(self, request, text):
+        return self.chat._build_chat_response(
+            request,
+            [
+                {
+                    "text": text,
+                    "meta_info": {
+                        "id": "chatcmpl-parallel",
+                        "prompt_tokens": 10,
+                        "completion_tokens": 40,
+                        "cached_tokens": 0,
+                        "finish_reason": {"type": "stop", "matched": None},
+                        "weight_version": "default",
+                    },
+                }
+            ],
+            created=123,
+        ).choices[0]
+
+    def _streamed_tool_calls(self, request, text):
+        async def stream():
+            deltas = [text[i : i + 4] for i in range(0, len(text), 4)] + [""]
+            parser_dict, lines = {}, []
+            for position, delta in enumerate(deltas):
+                async for line in self.chat._process_tool_call_stream(
+                    index=0,
+                    delta=delta,
+                    parser_dict=parser_dict,
+                    content={"meta_info": {"id": "chatcmpl-parallel"}},
+                    request=request,
+                    has_tool_calls={},
+                    created=123,
+                    flush=position == len(deltas) - 1,
+                ):
+                    lines.append(json.loads(line[len("data: ") :]))
+            remaining = self.chat._check_for_unstreamed_tool_args(
+                parser_dict[0],
+                {"meta_info": {"id": "chatcmpl-parallel"}},
+                request,
+                0,
+                123,
+            )
+            if remaining:
+                lines.append(json.loads(remaining[len("data: ") :]))
+            calls = {}
+            for chunk in lines:
+                for call in chunk["choices"][0]["delta"].get("tool_calls") or []:
+                    entry = calls.setdefault(call["index"], ["", ""])
+                    entry[0] += call["function"].get("name") or ""
+                    entry[1] += call["function"].get("arguments") or ""
+            return [
+                (index, name, json.loads(arguments))
+                for index, (name, arguments) in sorted(calls.items())
+            ]
+
+        return get_or_create_event_loop().run_until_complete(stream())
+
+    def test_parallel_tool_calls_false_returns_only_the_first_call(self):
+        text = self._two_weather_calls()
+        for extra, cities in (
+            ({}, ["Paris", "Tokyo"]),
+            ({"parallel_tool_calls": False}, ["Paris"]),
+        ):
+            with self.subTest(extra=extra):
+                choice = self._complete(self._weather_request(**extra), text)
+                self.assertEqual(
+                    [
+                        json.loads(c.function.arguments)["city"]
+                        for c in choice.message.tool_calls
+                    ],
+                    cities,
+                )
+                self.assertEqual(choice.finish_reason, "tool_calls")
+
+    def test_parallel_tool_calls_false_streams_only_the_first_call(self):
+        text = self._two_weather_calls()
+        for extra, cities in (
+            ({}, ["Paris", "Tokyo"]),
+            ({"parallel_tool_calls": False}, ["Paris"]),
+        ):
+            with self.subTest(extra=extra):
+                calls = self._streamed_tool_calls(
+                    self._weather_request(stream=True, **extra), text
+                )
+                self.assertEqual(
+                    [(index, args["city"]) for index, _, args in calls],
+                    list(enumerate(cities)),
+                )
+
+    def test_parallel_tool_calls_false_keeps_the_first_declared_call(self):
+        text = self._tool_call_text(("get_forecast", "Oslo"), ("get_weather", "Paris"))
+        expected = [(0, "get_weather", {"city": "Paris"})]
+        choice = self._complete(self._weather_request(parallel_tool_calls=False), text)
+        self.assertEqual(
+            [
+                (c.index, c.function.name, json.loads(c.function.arguments))
+                for c in choice.message.tool_calls
+            ],
+            expected,
+        )
+        self.assertEqual(
+            self._streamed_tool_calls(
+                self._weather_request(stream=True, parallel_tool_calls=False), text
+            ),
+            expected,
+        )
+
     def test_glm47_without_tools_has_no_tool_call_constraint(self):
         """A plain GLM47 chat must not get the full-assistant EBNF: its
         terminal state finishes the request even under ignore_eos."""
@@ -3110,6 +3247,72 @@ class ServingChatTestCase(CustomTestCase):
                     self.chat._validate_request(duplicate),
                     "Tool names must be unique across request and message tools.",
                 )
+
+    def test_tool_schema_cache_skips_revalidating_a_repeated_schema(self):
+        """SGLANG_TOOL_SCHEMA_CACHE_SIZE remembers schemas that validated; a
+        repeat skips validation but still gets the normalized schema."""
+        import sglang.srt.entrypoints.openai.serving_chat as serving_chat_mod
+
+        def request():
+            return ChatCompletionRequest(
+                model="x",
+                messages=[{"role": "user", "content": "hi"}],
+                tools=[
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "lookup",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"id": {"type": "varchar"}},
+                            },
+                        },
+                    }
+                ],
+            )
+
+        check = serving_chat_mod.Draft202012Validator.check_schema
+        for size, expected_checks in ((0, 2), (4, 1)):
+            with self.subTest(size=size):
+                serving_chat_mod._TOOL_SCHEMA_CACHE.clear()
+                self.addCleanup(serving_chat_mod._TOOL_SCHEMA_CACHE.clear)
+                with (
+                    envs.SGLANG_TOOL_SCHEMA_CACHE_SIZE.override(size),
+                    patch.object(
+                        serving_chat_mod.Draft202012Validator,
+                        "check_schema",
+                        side_effect=check,
+                    ) as spy,
+                ):
+                    for _ in range(2):
+                        req = request()
+                        self.assertIsNone(self.chat._validate_request(req))
+                        params = req.tools[0].function.parameters
+                        self.assertEqual(params["properties"]["id"]["type"], "string")
+                self.assertEqual(spy.call_count, expected_checks)
+
+    def test_tool_schema_cache_never_remembers_an_invalid_schema(self):
+        import sglang.srt.entrypoints.openai.serving_chat as serving_chat_mod
+
+        serving_chat_mod._TOOL_SCHEMA_CACHE.clear()
+        self.addCleanup(serving_chat_mod._TOOL_SCHEMA_CACHE.clear)
+        bad = {"type": "object", "properties": {"id": {"minLength": "x"}}}
+        with envs.SGLANG_TOOL_SCHEMA_CACHE_SIZE.override(4):
+            for _ in range(2):
+                req = ChatCompletionRequest(
+                    model="x",
+                    messages=[{"role": "user", "content": "hi"}],
+                    tools=[
+                        {
+                            "type": "function",
+                            "function": {"name": "lookup", "parameters": bad},
+                        }
+                    ],
+                )
+                self.assertIn(
+                    "invalid 'parameters' schema", self.chat._validate_request(req)
+                )
+        self.assertEqual(len(serving_chat_mod._TOOL_SCHEMA_CACHE), 0)
 
     def test_kimi_k3_rejects_message_tools_the_encoding_cannot_render(self):
         def tool(name="lookup", **fields):
@@ -3948,10 +4151,10 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(remaining, '["get_weather"]')
         self.assertEqual(finish_reason["type"], "stop")
 
-    def test_required_tool_choice_rejects_conflicting_output_constraint(self):
-        """response_format and a forced tool call cannot both be honored: the
-        tool-call constraint was dropped with only a warning, so the model was
-        constrained to a shape that can never contain a tool call."""
+    def test_named_tool_choice_rejects_conflicting_output_constraint(self):
+        """response_format and a forced named tool call cannot both be honored:
+        the tool-call constraint was dropped with only a warning, so the model
+        was constrained to a shape that can never contain a tool call."""
         tools = [{"type": "function", "function": {"name": "get_weather"}}]
         constraint = ("structural_tag", None)
         conflicting = [
@@ -3961,26 +4164,49 @@ class ServingChatTestCase(CustomTestCase):
                 "json_schema": {"name": "a", "schema": {"type": "object"}},
             },
         ]
-        for tool_choice in (
-            "required",
-            ToolChoice(function=ToolChoiceFuncName(name="get_weather")),
-        ):
-            for response_format in conflicting:
-                with self.subTest(tool_choice=tool_choice, rf=response_format["type"]):
-                    request = ChatCompletionRequest(
-                        model="x",
-                        messages=[{"role": "user", "content": "hi"}],
-                        tools=tools,
-                        tool_choice=tool_choice,
-                        response_format=response_format,
+        tool_choice = ToolChoice(function=ToolChoiceFuncName(name="get_weather"))
+        for response_format in conflicting:
+            with self.subTest(rf=response_format["type"]):
+                request = ChatCompletionRequest(
+                    model="x",
+                    messages=[{"role": "user", "content": "hi"}],
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    response_format=response_format,
+                )
+                with self.assertRaises(ValueError) as ctx:
+                    request.to_sampling_params(
+                        stop=[],
+                        model_generation_config={},
+                        tool_call_constraint=constraint,
                     )
-                    with self.assertRaises(ValueError) as ctx:
-                        request.to_sampling_params(
-                            stop=[],
-                            model_generation_config={},
-                            tool_call_constraint=constraint,
-                        )
-                    self.assertIn("cannot be combined", str(ctx.exception))
+                self.assertIn("cannot be combined", str(ctx.exception))
+
+    def test_required_tool_choice_overrides_conflicting_output_constraint(self):
+        tools = [{"type": "function", "function": {"name": "get_weather"}}]
+        tool_schema = {"type": "array", "minItems": 1}
+        conflicting = [
+            {"type": "json_object"},
+            {
+                "type": "json_schema",
+                "json_schema": {"name": "a", "schema": {"type": "object"}},
+            },
+        ]
+        for response_format in conflicting:
+            with self.subTest(rf=response_format["type"]):
+                request = ChatCompletionRequest(
+                    model="x",
+                    messages=[{"role": "user", "content": "hi"}],
+                    tools=tools,
+                    tool_choice="required",
+                    response_format=response_format,
+                )
+                params = request.to_sampling_params(
+                    stop=[],
+                    model_generation_config={},
+                    tool_call_constraint=("json_schema", tool_schema),
+                )
+                self.assertEqual(json.loads(params["json_schema"]), tool_schema)
 
     def test_auto_tool_choice_keeps_response_format_without_raising(self):
         """ "auto" means the model need not call a tool, so dropping the

@@ -4,17 +4,25 @@ import asyncio
 import json
 import logging
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import orjson
 from fastapi import HTTPException, Request
 from fastapi.responses import ORJSONResponse, StreamingResponse
 
+from sglang.srt.observability.log_redaction import redact_exception
 from sglang.srt.constants import ROUTING_KEY_HEADER
+from sglang.srt.entrypoints.openai.client_error_log import log_client_error
 from sglang.srt.entrypoints.openai.encoding_dsv32 import DS32EncodingError
 from sglang.srt.entrypoints.openai.protocol import ErrorResponse, OpenAIServingRequest
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
+from sglang.srt.observability.http_timing import request_arrival_time
 from sglang.srt.observability.req_time_stats import monotonic_time
+from sglang.srt.observability.request_phases import (
+    begin_thread_phases,
+    end_thread_phases,
+    request_phase_times,
+)
 from sglang.srt.runtime_context import get_observability
 from sglang.srt.server_args import ServerArgs
 
@@ -83,7 +91,9 @@ class OpenAIServingBase(ABC):
         """Handle the specific request type with common pattern
         If you want to override this method, you should be careful to record the validation time.
         """
-        received_time = monotonic_time()
+        handler_entry = monotonic_time()
+        http_start = request_arrival_time(raw_request)
+        received_time = handler_entry if http_start is None else http_start
 
         try:
             # Validate request
@@ -99,13 +109,19 @@ class OpenAIServingBase(ABC):
             # Convert off-loop: jinja render + full-prompt tokenization blocks
             # the loop on long prompts, and the rust tokenizer releases the GIL.
             loop = asyncio.get_running_loop()
+            phase_times = request_phase_times(raw_request)
+            phase_times["handler_entry"] = handler_entry
+            if http_start is not None:
+                phase_times["http_start"] = http_start
             adapted_request, processed_request = await loop.run_in_executor(
-                None, self._convert_to_internal_request, request, raw_request
+                None, self._timed_convert, request, raw_request, phase_times
             )
 
             if isinstance(adapted_request, (GenerateReqInput, EmbeddingReqInput)):
                 # Only set timing fields if adapted_request supports them
                 adapted_request.received_time = received_time
+            if isinstance(adapted_request, GenerateReqInput):
+                adapted_request.phase_times = phase_times
 
             # Note(Xinyuan): raw_request below is only used for detecting the connection of the client
             if hasattr(request, "stream") and request.stream:
@@ -127,14 +143,14 @@ class OpenAIServingBase(ABC):
                 status_code=400,
             )
         except DS32EncodingError as e:
-            logger.info(f"DS32EncodingError: {e}")
+            logger.info(f"DS32EncodingError: {redact_exception(e)}")
             return self.create_error_response(
                 message=str(e),
                 err_type="BadRequest",
                 status_code=400,
             )
         except Exception as e:
-            logger.exception(f"Error in request: {e}")
+            logger.exception(f"Error in request: {redact_exception(e)}")
             return self.create_error_response(
                 message=f"Internal server error: {str(e)}",
                 err_type="InternalServerError",
@@ -145,6 +161,16 @@ class OpenAIServingBase(ABC):
     def _request_id_prefix(self) -> str:
         """Generate request ID based on request type"""
         pass
+
+    def _timed_convert(self, request, raw_request, phase_times: Dict[str, float]):
+        """Run the conversion, recording its span and the phases it reports."""
+        phase_times["convert_start"] = monotonic_time()
+        begin_thread_phases()
+        try:
+            return self._convert_to_internal_request(request, raw_request)
+        finally:
+            phase_times.update(end_thread_phases())
+            phase_times["convert_end"] = monotonic_time()
 
     @abstractmethod
     def _convert_to_internal_request(
@@ -213,7 +239,9 @@ class OpenAIServingBase(ABC):
             param=param,
             code=status_code,
         )
-        return ORJSONResponse(content=error.model_dump(), status_code=status_code)
+        response = ORJSONResponse(content=error.model_dump(), status_code=status_code)
+        log_client_error(response, err_type, message)
+        return response
 
     def create_streaming_error_response(
         self,
@@ -247,7 +275,7 @@ class OpenAIServingBase(ABC):
                 else None
             )
         except json.JSONDecodeError as e:
-            logger.exception(f"Error in request: {e}")
+            logger.exception(f"Error in request: {redact_exception(e)}")
             raw_labels = None
 
         if isinstance(raw_labels, dict):

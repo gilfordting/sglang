@@ -18,6 +18,7 @@ No torch.compile.
 
 from __future__ import annotations
 
+import os
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
@@ -60,6 +61,13 @@ if TYPE_CHECKING:
         BaseCudaGraphRunner,
     )
     from sglang.srt.model_executor.runner.shape_key import ShapeKey
+
+
+def _graph_capture_warmup_iters() -> int:
+    """Eager warmups before each graph capture: SGLANG_BOOT_CAPTURE_WARMUPS (default 2, at least 1).
+
+    The first warmup loads kernels and allocates workspace outside the recording; a second repeats the same work."""
+    return max(1, int(os.environ.get("SGLANG_BOOT_CAPTURE_WARMUPS", "2")))
 
 
 class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend):
@@ -135,7 +143,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         post_warmup_hook: Optional[Callable[[], None]] = None,
     ) -> None:
         warmup_out = None
-        for _ in range(2):
+        for _ in range(_graph_capture_warmup_iters()):
             self._device_module.synchronize()
             self._tp_group.barrier()
             with self._precarve.measure():

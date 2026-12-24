@@ -1,5 +1,6 @@
 import unittest
 
+from sglang.srt.environ import envs
 from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite, parse_spec_tp_sync
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -24,6 +25,20 @@ class TestParseSpecTpSync(CustomTestCase):
         # Ranks with the same logits draw the same draft noise.
         self.assertNotIn(DRAFT, parse_spec_tp_sync("rng"))
         self.assertIn(DRAFT, parse_spec_tp_sync("dspark-draft"))
+
+    def test_default_broadcasts_every_rng_site(self):
+        # The DFlash selector and the sampled accepts draw rank-local randoms; a
+        # default without them lets TP ranks commit different tokens and hang.
+        sites = parse_spec_tp_sync(envs.SGLANG_SPEC_TP_SYNC.get())
+        for site in (
+            SpecTpSyncSite.DFLASH_SELECTOR,
+            SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE,
+            SpecTpSyncSite.DFLASH_TARGET,
+            SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE,
+            SpecTpSyncSite.DSPARK_TARGET,
+        ):
+            with self.subTest(site=site.slug):
+                self.assertIn(site, sites)
 
 
 if __name__ == "__main__":

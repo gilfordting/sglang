@@ -124,7 +124,10 @@ from sglang.srt.observability.metrics_collector import (
     tokenizer_metric_labels,
 )
 from sglang.srt.observability.request_dump import CrashDumpGrace
-from sglang.srt.observability.startup_time import build_engine_startup_time
+from sglang.srt.observability.startup_time import (
+    build_engine_startup_time,
+    launcher_import_seconds,
+)
 from sglang.srt.observability.trace import process_tracing_init, trace_set_thread_info
 from sglang.srt.parser.template_detection import resolve_auto_parsers
 from sglang.srt.parser.template_manager import TemplateManager
@@ -1167,21 +1170,22 @@ class Engine(EngineScoreMixin, EngineBase):
                 for info in scheduler_init_result.scheduler_infos
             ),
             tokenizer_e2e=time.perf_counter() - startup_tic,
+            launcher_import=launcher_import_seconds(startup_tic),
         )
         set_startup_time(startup_time)
         cuda_graph_timings = ", ".join(
             f"{phase}={duration:.2f}"
             for phase, duration in startup_time["cuda_graph"].items()
         )
+        phase_timings = ", ".join(
+            f"{phase}={duration:.2f}"
+            for phase, duration in startup_time.items()
+            if phase != "cuda_graph"
+        )
         logger.info(
-            "Engine startup timings (s): load_weight=%.2f, "
-            "kv_cache_allocation=%.2f, scheduler_e2e=%.2f, "
-            "cuda_graph={%s}, tokenizer_e2e=%.2f",
-            startup_time["load_weight"],
-            startup_time["kv_cache_allocation"],
-            startup_time["scheduler_e2e"],
+            "Engine startup timings (s): %s, cuda_graph={%s}",
+            phase_timings,
             cuda_graph_timings,
-            startup_time["tokenizer_e2e"],
         )
 
     @classmethod
