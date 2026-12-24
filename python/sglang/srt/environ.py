@@ -1900,6 +1900,12 @@ class Envs:
     # without rank 0's broadcast TP ranks commit different tokens and then hang in
     # mismatched collectives. If TP ranks still diverge or hang, set "all".
     SGLANG_SPEC_TP_SYNC = EnvStr(_k31_gb_best("all,-dflash-accept-greedy", "rng"))
+    # Debug: all-gather and compare every TP rank's speculative step every step;
+    # log totals every N steps (spec_rank_check.py).
+    SGLANG_SPEC_RANK_CHECK = EnvInt(0)
+    # Debug: replay the DFlash draft forward every N decode steps and compare its
+    # modules on the rank and across ranks (draft_replay_check.py).
+    SGLANG_SPEC_DRAFT_REPLAY_CHECK = EnvInt(0)
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch

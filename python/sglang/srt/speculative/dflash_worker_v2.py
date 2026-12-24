@@ -156,6 +156,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_sampling_mask import (
     SpeculativeSamplingMaskCapture,
 )
+from sglang.srt.speculative.spec_rank_check import RankAgreementCheck
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import (
     SIMULATE_ACC_LEN,
@@ -633,6 +634,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         # Under dp attention, peer DP ranks run different (idle) paths, so
         # spec broadcasts must stay within the attn-TP group.
         self._tp_sync = SpecTpSync(get_dp_tp_group())
+        self._rank_check = RankAgreementCheck.from_env(get_dp_tp_group())
         check_simulate_acc_token_mode()
         # The forced lengths overwrite accept_len after its broadcast, so every rank
         # draws them from the same server-seeded stream.
@@ -682,6 +684,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
+        from sglang.srt.speculative.draft_replay_check import DraftReplayCheck
+
+        self._replay_check = DraftReplayCheck.from_env(
+            get_dp_tp_group(), self.draft_model, int(self.draft_model.config.hidden_size)
+        )
+        self._proj_check_calls = 0
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
@@ -2729,6 +2737,25 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ctx_swa_cache_loc=swa_cache_loc,
             )
 
+    def _check_projection(self, target_hidden: torch.Tensor) -> None:
+        from sglang.srt.speculative.draft_replay_check import _maxdiff
+
+        chk = self._replay_check
+        th = chk._gather(target_hidden.contiguous())
+        tin = _maxdiff(th[0], th[-1])
+        outs = []
+        for _ in range(2):
+            with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
+                outs.append(self.draft_model.project_target_hidden(target_hidden).clone())
+        selfd = _maxdiff(outs[0], outs[1])
+        g = chk._gather(outs[0])
+        cross = _maxdiff(g[0], g[-1])
+        chk._log(
+            "projection call %d rows %d: target_hidden cross-rank (max|d|, max, n) %s; "
+            "fc+norm rank-self %s; cross-rank %s",
+            self._proj_check_calls, int(target_hidden.shape[0]), tin, selfd, cross,
+        )
+
     def _append_target_hidden_decode(
         self,
         *,
@@ -2739,6 +2766,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         commit_lens: torch.Tensor,
         swa_cache_loc: Optional[torch.Tensor] = None,
     ) -> None:
+        if self._replay_check is not None:
+            self._proj_check_calls += 1
+            if self._proj_check_calls % self._replay_check._every == 0:
+                self._check_projection(target_hidden)
         # The aux graphs hold no sliding-window locations: such drafts append eagerly.
         if not self._use_aux_graph or swa_cache_loc is not None:
             self._append_target_hidden_to_draft_kv_by_loc(
@@ -3755,6 +3786,14 @@ class DFlashWorkerV2(BaseSpecWorker):
                 batch_output.next_token_ids,
             )
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_TARGET, next_token_ids)
+            if self._rank_check is not None and not batch.forward_mode.is_idle():
+                self._rank_check.observe(
+                    "prefill",
+                    len(batch.reqs),
+                    seq_lens=batch.seq_lens,
+                    logits=logits_output.next_token_logits,
+                    next_token_ids=next_token_ids,
+                )
             new_seq_lens = batch.seq_lens
             batch_output.new_seq_lens = new_seq_lens
             if on_publish is not None:
@@ -4123,6 +4162,25 @@ class DFlashWorkerV2(BaseSpecWorker):
         ):
             draft_out = self.draft_model_runner.forward(forward_batch)
         draft_logits_output = draft_out.logits_output
+        if self._rank_check is not None:
+            self._check_draft_hidden = draft_logits_output.hidden_states
+        if self._replay_check is not None and self._replay_check.due():
+            if self._replay_check._steps == self._replay_check._every:
+                logger.error(
+                    "Draft replay check paths: graph=%s aux_graph=%s megakernel_aux=%s "
+                    "fc_tp_columns=%s tp_sync=%s",
+                    draft_out.can_run_graph, self._use_aux_graph,
+                    self._megakernel_aux is not None,
+                    getattr(self.draft_model, "fc_tp_columns", None),
+                    envs.SGLANG_SPEC_TP_SYNC.get(),
+                )
+            self._replay_check.run(
+                self.draft_model_runner,
+                forward_batch,
+                draft_logits_output.hidden_states,
+                bs * block_size,
+                lambda: draft_tp_context(self.draft_parallel_layout),
+            )
 
         if (
             self._is_domino
@@ -4457,6 +4515,34 @@ class DFlashWorkerV2(BaseSpecWorker):
                 target_predict=target_predict,
                 cutoff_verify_lens=None if layout is None else layout.verify_lens,
                 verify_shard=verify_shard,
+            )
+        if self._rank_check is not None:
+            sampler = self._draft_sampler
+            selector_sample = getattr(self, "_selector_sample", None)
+            self._rank_check.observe(
+                "decode",
+                bs,
+                positions=prefix_lens,
+                temperatures=sampling_info.temperatures,
+                uniforms=(
+                    sampler.uniforms[:bs]
+                    if isinstance(sampler, _SelectorDraftSampler)
+                    else None
+                ),
+                logits=logits_output.next_token_logits,
+                draft_hidden=getattr(self, "_check_draft_hidden", None),
+                target_hidden=getattr(logits_output, "hidden_states", None),
+                candidates=candidates,
+                candidate_ids=None if selector_sample is None else selector_sample[0],
+                q_rows=None if selector_sample is None else selector_sample[1],
+                accept_len=accept_len,
+                commit_lens=commit_lens,
+                out_tokens=torch.where(
+                    torch.arange(out_tokens.shape[-1], device=out_tokens.device)[None, :]
+                    < commit_lens.view(-1, 1),
+                    out_tokens.view(bs, -1),
+                    -1,
+                ),
             )
         if self._acceptance_estimator is not None and SIMULATE_ACC_LEN <= 0:
             self._observe_acceptance(
